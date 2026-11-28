@@ -35,6 +35,8 @@ writeFileSync(join(mc, 'cards.jsonl'), cards.map((c) => JSON.stringify(c)).join(
 writeFileSync(join(mc, 'turns.jsonl'), '', 'utf8');
 writeFileSync(join(mc, 'state.json'), JSON.stringify({ energy: 50, mood: 50, activity: '待着', sleeping: false }), 'utf8');
 writeFileSync(join(sa, 'deleted-thoughts.jsonl'), JSON.stringify({ id: 'k2', ts: now }) + '\n', 'utf8');
+const thoughtsFile = join(sa, 'thoughts.jsonl');
+writeFileSync(thoughtsFile, JSON.stringify({ id: 'k2', ts: now, text: '仍在原文件' }) + '\n', 'utf8');
 
 const world = new MemoryCoreWorld({
   cfg: { ...MEMORY_CORE_DEFAULTS, enabled: true, siteEnabled: false, memoryEnabled: true, absorbSelfThought: false },
@@ -48,7 +50,11 @@ await world.start({
   store: { range: () => [] },
 } as never);
 
-(world as unknown as { pruneDeletedThoughts(): void }).pruneDeletedThoughts();
+const deletion = world as unknown as { pruneDeletedThoughts(): void };
+deletion.pruneDeletedThoughts();
+ok(readFileSync(join(mc, 'cards.jsonl'), 'utf8').includes('c1'), '原文还在时不撤回关联卡片');
+writeFileSync(thoughtsFile, '', 'utf8');
+deletion.pruneDeletedThoughts();
 
 const left = readFileSync(join(mc, 'cards.jsonl'), 'utf8');
 ok(!left.includes('c1'), '01) 由被删想法收成的卡片被撤回了');

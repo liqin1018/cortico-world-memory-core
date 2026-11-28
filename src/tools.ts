@@ -17,12 +17,8 @@ export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'mcore_write',
     description:
-      '写一条记忆。kind：fact=关于对方的事实，self=关于你自己的，'
-      + 'episode=你自己经历过的（有画面有情绪的事，一天 3-5 条正常），'
-      + 'promise=答应过的事（必须写 dueAt），note=临时信息和技术操作。'
-      + '一条只写一件事，40-80 字。旧记录用 closes 关掉。'
-      + '对方明确说「记一下 / 记住 / 别忘了」时必须调用，按语义选 kind；'
-      + '编号只在对方问起时给。',
+      '写记忆。fact=对方事实，self=自己或关系，episode=亲身经历，promise=承诺须带 dueAt，note=临时或技术操作。'
+      + '对方要求记住时必调；一条一事，只在对方问起时给编号。',
     parameters: obj(
       {
         kind: {
@@ -35,6 +31,7 @@ export const TOOL_SPECS: ToolSpec[] = [
         tags: { type: 'array', items: { type: 'string' } },
         dueAt: { type: 'string', description: 'promise 用：ISO 或 YYYY-MM-DD HH:MM；没有截止时间写 none' },
         closes: { type: 'string', description: '要关掉的旧 id' },
+        keepLongTerm: { type: 'boolean', description: '明确要求长期保留才传 true' },
       },
       ['kind', 'text'],
     ),
@@ -53,6 +50,7 @@ export const TOOL_SPECS: ToolSpec[] = [
         tags: { type: 'array', items: { type: 'string' } },
         dueAt: { type: 'string', description: 'promise 用；none 清空' },
         done: { type: 'boolean', description: '做完' },
+        keepLongTerm: { type: 'boolean', description: '按对方要求开关长期保留' },
       },
       ['id'],
     ),
@@ -61,10 +59,8 @@ export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'mcore_recall',
     description:
-      '查记忆。给 query 按内容搜（同时搜最近 7 天原文和工作区笔记），不给就看最近几条；'
-      + 'mode=open 看没做完的承诺和今天的安排，mode=archive 翻归档（要 query）；'
-      + '给 id 看这条记忆的出处（当时的原话 + 前后文）。'
-      + '对方提到人或旧事、问「你还记得吗」时先查再答。',
+      'query 搜记忆、近 7 天原文和工作区笔记；不传看最近。'
+      + 'open 查未完承诺和日程，archive 搜归档（须 query），id 查出处。提到旧事先查再答。',
     parameters: obj(
       {
         query: { type: 'string', description: '关键词就够' },

@@ -15,6 +15,9 @@ const ok = (cond: boolean, msg: string) => {
 };
 
 let created = 0;
+let assessed = 0;
+let applied = 0;
+const chilled: string[][] = [];
 const hooks: SiteHooks = {
   snapshot: () => ({}) as never,
   docs: () => [],
@@ -35,6 +38,15 @@ const hooks: SiteHooks = {
   importData: () => ({}) as never,
   archiveSearch: () => [],
   deleteTurn: () => false,
+  sourceContext: () => [],
+  fishPage: () => ({ rows: [], before: null }),
+  removeTurns: () => ({ removed: 0, hidden: 0 }),
+  chillPreview: () => [{ id: 'candidate', text: '冷层候选', kind: 'episode', weight: 0.2, lastActivityAt: '2026-09-01T00:00:00.000Z', idleDays: 87, stamp: 'version' }],
+  assessChill: async () => { assessed += 1; return { id: 'draft', suggestions: [] }; },
+  applyChillReview: () => { applied += 1; return { kept: 0, chilled: 0, summarized: 0, duplicate: 0 }; },
+  keepSuggestions: () => [],
+  chillCards: (ids) => { chilled.push(ids); return ids.length; },
+  warmCards: () => 0,
   patchState: () => ({}) as never,
   planAction: () => ({}),
   exportAll: () => ({ body: 'x', mime: 'text/plain', filename: 'x.txt' }),
@@ -79,8 +91,19 @@ ok(home.body.includes('mcore-token'), '1) meta 标签在 HTML 里');
 const next = await call('GET', '/next');
 const nextToken = /name="mcore-token" content="([^"]+)"/.exec(next.body)?.[1] ?? '';
 ok(next.status === 200, `1.1) 新版入口可访问（${next.status}）`);
-ok(next.body.includes('记忆核心 · 新版星系'), '1.1) 新版页面标题正确');
+ok(next.body.includes('记忆核心 · 记忆星图') && home.body === next.body, '首页与新版地址打开同一记忆工作台');
 ok(nextToken.length > 10 && nextToken === token, '1.1) 新版页面复用同一令牌');
+
+for (const path of ['/observatory', '/observatory/']) {
+  const observatory = await call('GET', path);
+  ok(observatory.status === 302, `${path} 转入统一星图`);
+  ok(!observatory.body.includes('mcore-token'), `${path} 不注入写入令牌`);
+}
+ok((await call('HEAD', '/observatory/galaxy.js')).status === 404, '已移除旧观测台星图绘制脚本');
+for (const asset of ['atlas.js', 'scene.js', 'three.module.min.js', 'three.core.min.js', 'play.svg', 'pause.svg', 'film.svg']) {
+  const file = await call('HEAD', `/starfield/${asset}`);
+  ok(file.status === 200, `动态星河资源 ${asset} 可访问`);
+}
 
 /* 2) Host 白名单 */
 const evilHost = await call('GET', '/api/snapshot', { headers: { host: 'evil.example' } });
@@ -123,6 +146,34 @@ const nextWrite = await call('POST', '/api/cards', {
   body: '{"kind":"fact","text":"新版入口写入"}',
 });
 ok(nextWrite.status === 201 && created === 2, `5) 新版页面令牌可写入（${nextWrite.status}）`);
+
+const preview = await call('GET', '/api/chill');
+ok(preview.status === 200 && JSON.parse(preview.body)[0]?.id === 'candidate' && !chilled.length, '6) GET 冷层预览只读，不写卡');
+const previewDenied = await call('GET', '/api/chill', { headers: { host: 'evil.example' } });
+ok(previewDenied.status === 403, '6) 冷层预览仍检查 Host');
+const chillHeaders = { 'content-type': 'application/json', 'x-mcore-token': token };
+const denied = await call('POST', '/api/chill', { body: '{"ids":["candidate"]}' });
+ok(denied.status === 403 && !chilled.length, '6) 整理仍需写令牌');
+for (const body of ['{}', '{"ids":[]}', '{"ids":[null,0,{},""]}']) {
+  const empty = await call('POST', '/api/chill', { headers: chillHeaders, body });
+  ok(empty.status === 200 && JSON.parse(empty.body).changed === 0 && !chilled.length, `6) ${body} 不执行整理`);
+}
+const confirmed = await call('POST', '/api/chill', { headers: chillHeaders, body: '{"ids":["candidate"]}' });
+ok(confirmed.status === 200 && JSON.parse(confirmed.body).changed === 1 && chilled[0]?.[0] === 'candidate', '6) 只提交选中的 ID');
+
+for (const path of ['/api/chill/review', '/api/chill/review/apply']) {
+  const before = assessed + applied;
+  const blocked = await call('POST', path, { body: '{}' });
+  const readOnly = await call('GET', path);
+  ok(blocked.status === 403 && readOnly.status === 405 && assessed + applied === before, `${path} 只允许带令牌的 POST`);
+  const accepted = await call('POST', path, { headers: chillHeaders, body: '{}' });
+  ok(accepted.status === 200 && assessed + applied === before + 1, `${path} 带令牌进入对应流程`);
+}
+
+const suggestionsPath = '/api/keep-suggestions';
+const keepBody = '{"id":"thought","decision":"keep"}';
+ok((await call('GET', suggestionsPath)).status === 200, '7) 可以查看她保留的记忆');
+ok((await call('POST', suggestionsPath, { headers: chillHeaders, body: keepBody })).status === 405, '7) 记录只读，不能再手动确认');
 
 await site.stop();
 console.log(bad ? `\n${bad} 项失败` : '\n全部通过');

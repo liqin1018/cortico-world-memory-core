@@ -3,13 +3,15 @@
  * 跑法：node --experimental-transform-types tools/test-upgrade.ts
  */
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CardStore, RawLog, demoteTech } from '../src/store.ts';
 import { rankCards, rankCardsScored, rankRaw } from '../src/recall.ts';
 import { MemoryCoreWorld } from '../src/world.ts';
-import { MEMORY_CORE_DEFAULTS } from '../src/config.ts';
+import { MEMORY_CORE_CONFIG_GROUP, MEMORY_CORE_DEFAULTS } from '../src/config.ts';
+import type { SiteHooks } from '../src/site.ts';
 import { TOOL_SPECS } from '../src/tools.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -242,7 +244,7 @@ const ok = (cond: boolean, msg: string) => {
 
   const card = (world as unknown as { store: CardStore }).store.active().find((c) => c.text.includes('香菜'));
   ok(Boolean(card?.src?.ts), '10) 写卡时记下了出处时间');
-  const recalled = String(await recall.handler({ query: '香菜' }));
+  const recalled = String(await recall.handler({ query: '香菜 外卖' }));
   ok(recalled.includes('↩'), '10) 召回输出带 ↩ 出处标记');
   ok(recalled.includes('卡片本身是改写的'), '10) 召回首行说明这是改写不是原话');
 
@@ -351,13 +353,27 @@ const ok = (cond: boolean, msg: string) => {
   ok(store.active().some((c) => c.id === plain.id), '13) 但还在 active 里（没删）');
   ok(store.warm([plain.id]) === 1 && store.recallable().some((c) => c.id === plain.id), '13) 能一键回暖');
   ok(store.chillEligible(0).length === 0, '13) chillAfterDays=0 时没有候选');
+
+  store.chill([plain.id]);
+  store.update(plain.id, { keepLongTerm: true });
+  ok(plain.keepLongTerm === true && !plain.coldAt && plain.weight === 0.4, '13) 长期保留不加权，冷卡立即回暖');
+  ok(store.chill([plain.id]) === 0 && !store.chillEligible().some((c) => c.id === plain.id), '13) 长期保留不在冷层候选中，底层也不会下沉');
+  const revised = store.revise(plain.id, '两百天前的一条低权重记忆（补充）')!;
+  ok(revised.keepLongTerm === true, '13) 网页改正文继承长期保留');
+  const target = store.add({ kind: 'episode', text: '另一张可合并的冷层记忆', weight: 0.4, createdAt: old }).card;
+  store.chill([target.id]);
+  store.merge(target.id, [revised.id]);
+  ok(target.keepLongTerm === true && !target.coldAt, '13) 合并保留标记并回暖');
+  const restored = new CardStore(mkdtempSync(join(tmpdir(), 'mcore-keep-restore-')));
+  restored.importCards(JSON.parse(JSON.stringify([{ ...target, coldAt: old }])));
+  ok(restored.find(target.id)?.keepLongTerm === true && !restored.find(target.id)?.coldAt, '13) 导入恢复保留标记，且不恢复冲突的冷层状态');
 }
 
 /* 14) 冷层在召回里的表现：搜索还能找到并标 ❄，「最近」不带它 */
 {
   const dataDir = mkdtempSync(join(tmpdir(), 'mcore-coldrecall-'));
   const world = new MemoryCoreWorld({
-    cfg: { ...MEMORY_CORE_DEFAULTS, enabled: true, siteEnabled: false, memoryEnabled: true },
+    cfg: { ...MEMORY_CORE_DEFAULTS, enabled: true, siteEnabled: false, memoryEnabled: true, recallMaxChars: 120 },
     dataDir,
     timezone: 'Asia/Shanghai',
     botDir: dataDir,
@@ -372,9 +388,36 @@ const ok = (cond: boolean, msg: string) => {
 
   const recent = String(await recall.handler({}));
   ok(!recent.includes('自行车'), '14) 「最近」不带冷层');
+  const weak = String(await recall.handler({ query: '土星轨道' }));
+  ok(weak.includes('下面只是沾边') && weak.includes('自行车'), '14) 弱匹配仍会作为线索返回');
+  ok(Boolean(store.find(id)?.coldAt) && store.find(id)?.uses === 0 && !store.find(id)?.lastUsedAt, '14) 弱匹配不计数、不刷新时间、不回暖');
+  const punctuation = String(await recall.handler({ mode: 'search', query: '？！' }));
+  ok(punctuation.includes('有效的关键词') && Boolean(store.find(id)?.coldAt), '14) 无有效词的搜索不退化成最近召回');
   const searched = String(await recall.handler({ mode: 'search', query: '自行车' }));
   ok(searched.includes('❄'), '14) 搜索仍然找得到冷层，并标 ❄');
   ok(!store.find(id)?.coldAt, '14) 真被用上一次就自动回暖');
+
+  const strong = Array.from({ length: 3 }, (_, ix) => store.add({
+    kind: 'episode', text: `唯一码银河望远镜记录 ${ix} ${'长'.repeat(140)}`,
+  }).card);
+  store.chill(strong.map((c) => c.id));
+  const limited = String(await recall.handler({ query: '银河望远镜' }));
+  ok(strong.some((c) => limited.includes(c.id.slice(0, 8))) && strong.some((c) => !limited.includes(c.id.slice(0, 8))), '14) 输出预算使部分强匹配没有返回');
+  ok(strong.every((c) => limited.includes(c.id.slice(0, 8)) ? c.uses === 1 && !c.coldAt : c.uses === 0 && Boolean(c.coldAt)), '14) 只计数并回暖实际返回的强匹配');
+
+  const hooks = (world as unknown as { siteHooks(): SiteHooks }).siteHooks();
+  const old = new Date(Date.now() - 45 * 86_400_000).toISOString();
+  const a = store.add({ kind: 'episode', text: '候选甲，留在普通记忆', createdAt: old, weight: 0.2 }).card;
+  const b = store.add({ kind: 'note', text: '候选乙，确认前设为长期保留', createdAt: old, weight: 0.2 }).card;
+  const c = store.add({ kind: 'episode', text: '候选丙，留待下次整理', createdAt: old, weight: 0.2 }).card;
+  const preview = hooks.chillPreview();
+  ok([a, b, c].every((card) => preview.some((row) => row.id === card.id && row.lastActivityAt === old && row.idleDays >= 45 && row.text === card.text && row.weight === card.weight)), '14) 候选预览提供逐条依据');
+  ok(hooks.chillCards([]) === 0 && hooks.chillCards(['invalid']) === 0, '14) 空选或无效 ID 不执行整理');
+  hooks.updateCard(b.id, { keepLongTerm: true });
+  ok(!hooks.health().deadIds.includes(b.id), '14) 长期保留不进体检的批量退休名单');
+  ok(hooks.chillCards([a.id, b.id, id]) === 1 && Boolean(a.coldAt) && !b.coldAt && !c.coldAt, '14) 只沉选中的实时合格卡，跳过改为长期保留或原本不合格的卡');
+  hooks.updateCard(b.id, { keepLongTerm: false });
+  ok(!b.keepLongTerm && hooks.chillPreview().some((row) => row.id === b.id), '14) 网页取消长期保留后恢复正常候选判定');
   await world.stop();
 }
 
@@ -913,6 +956,100 @@ const ok = (cond: boolean, msg: string) => {
   const all = store.active();
   ok(all.find((c) => c.text.includes('123'))?.kind === 'episode', '29) 导入的旧数据不被改');
   ok(all.find((c) => c.text.includes('456'))?.kind === 'note', '29) 模型新写的会被降级');
+}
+
+/* 30) 配置、工具列表、README/package/describe 与代码同步 */
+{
+  const props = MEMORY_CORE_CONFIG_GROUP.schema.properties as Record<string, { type?: string }>;
+  ok(props['worlds.memory-core.synonyms']?.type === 'string', '30) 设置页有 synonyms');
+  ok(props['worlds.memory-core.shareSelfThought']?.type === 'boolean', '30) 设置页有 shareSelfThought');
+  ok(props['worlds.memory-core.absorbSelfThought']?.type === 'boolean', '30) 设置页有 absorbSelfThought');
+  ok(MEMORY_CORE_DEFAULTS.synonyms === '', '30) synonyms 默认空');
+  ok(MEMORY_CORE_DEFAULTS.shareSelfThought === true, '30) shareSelfThought 默认开');
+  ok(MEMORY_CORE_DEFAULTS.absorbSelfThought === true, '30) absorbSelfThought 默认开');
+  ok(String(MEMORY_CORE_CONFIG_GROUP.schema.description ?? '').includes('5 个工具'), '30) 设置页简介写 5 个工具');
+
+  ok(TOOL_SPECS.length === 5, `30) 工具数是 5（现在 ${TOOL_SPECS.length}）`);
+  ok(TOOL_SPECS.some((t) => t.name === 'mcore_update'), '30) 工具列表含 mcore_update');
+
+  const describe = JSON.parse(readFileSync(join(root, 'describe.json'), 'utf8')) as {
+    tools?: Array<{ name?: string }>;
+    prompts?: Array<{ content?: string }>;
+  };
+  const describeNames = (describe.tools ?? []).map((t) => String(t.name ?? ''));
+  const specNames = TOOL_SPECS.map((t) => t.name);
+  ok(describeNames.length === specNames.length, `30) describe 工具数同步（${describeNames.length}/${specNames.length}）`);
+  ok(describeNames.join('|') === specNames.join('|'), '30) describe 工具顺序与 TOOL_SPECS 一致');
+  ok(describeNames.includes('mcore_update'), '30) describe 含 mcore_update');
+
+  const envPrompt = readFileSync(join(root, 'ENV_PROMPT.md'), 'utf8').replace(/\r\n/g, '\n').trim();
+  const describePrompt = String(describe.prompts?.[0]?.content ?? '');
+  ok(describePrompt === envPrompt, '30) describe 提示词与 ENV_PROMPT 同步');
+  ok(describePrompt.length <= 520, `30) describe 提示词 ≤ 520 字（现在 ${describePrompt.length}）`);
+
+  const readme = readFileSync(join(root, 'README.md'), 'utf8');
+  ok(readme.includes('五个工具'), '30) README 写的是五个工具');
+  ok(readme.includes('mcore_update'), '30) README 列出 mcore_update');
+  ok(!readme.includes('四个工具') && !readme.includes('4 个工具'), '30) README 没有旧的工具数');
+  ok(readme.includes('3150') && readme.includes('520'), '30) README 的预算数字是当前的');
+
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as {
+    description?: string;
+    cortico?: { locales?: { zh?: { description?: string }; en?: { description?: string } } };
+  };
+  const zh = String(pkg.cortico?.locales?.zh?.description ?? '');
+  const en = String(pkg.cortico?.locales?.en?.description ?? '');
+  ok(String(pkg.description ?? '').includes('五个工具'), '30) package 中文简介写五个工具');
+  ok(zh.includes('五个工具'), '30) package zh 简介写五个工具');
+  ok(en.includes('Five tools'), '30) package en 简介写 Five tools');
+  ok(!String(pkg.description ?? '').includes('四个工具') && !zh.includes('四个工具'), '30) package 没有旧的四个工具');
+  ok(!en.includes('Four tools'), '30) package en 没有旧的 Four tools');
+}
+
+{
+  const dataDir = mkdtempSync(join(tmpdir(), 'mcore-proposals-'));
+  const thoughtDir = join(dataDir, 'self-awareness');
+  mkdirSync(thoughtDir);
+  const cfg = { ...MEMORY_CORE_DEFAULTS, memoryEnabled: true, siteEnabled: false };
+  const context = { cfg, dataDir, timezone: 'Asia/Shanghai' } as never;
+  const world = new MemoryCoreWorld(context) as unknown as { siteHooks(): SiteHooks; store: CardStore };
+  const hooks = world.siteHooks();
+  const landmark = world.store.add({ kind: 'episode', text: '周末第一次在北坡看流星', weight: 0.2 }).card;
+  const park = world.store.add({ kind: 'episode', text: '周末去了南边公园', weight: 0.3 }).card;
+  const sea = world.store.add({ kind: 'episode', text: '周末在海边放风筝', weight: 0.3 }).card;
+  world.store.chill([landmark.id]);
+  const suggestion = (id: string, cardId: string, text: string) => ({
+    id, ts: new Date().toISOString(), text: '一条独处想法', importance: 5,
+    memoryKeep: { cardId, reason: '这段经历值得纪念', textHash: createHash('sha256').update(text).digest('hex') },
+  });
+  const thoughtFile = join(thoughtDir, 'thoughts.jsonl');
+  const thoughts = [suggestion('landmark', landmark.id, landmark.text), suggestion('park', park.id, park.text), suggestion('sea', sea.id, sea.text), suggestion('bad', sea.id, '别的内容')];
+  const writeThoughts = () => writeFileSync(thoughtFile, thoughts.map((thought) => JSON.stringify(thought)).join('\n'));
+  const tick = () => (world as unknown as { tick(force: boolean): Promise<void> }).tick(true);
+  writeThoughts();
+  ok(!hooks.keepSuggestions().length && landmark.coldAt && !landmark.keepLongTerm, '32) tick 之前不写卡');
+  await tick();
+  ok(landmark.keepLongTerm === true && !landmark.coldAt && landmark.weight === 0.2, '32) 她觉得重要就直接保留并回暖，不改权重');
+  ok(park.keepLongTerm === true && sea.keepLongTerm === true, '32) 同轮其他有效建议也直接保留');
+  ok(hooks.keepSuggestions().length === 3, '32) 记录列出她保留的三条，过滤内容不符条目');
+  world.store.update(landmark.id, { keepLongTerm: false });
+  await tick();
+  ok(landmark.keepLongTerm !== true, '32) 你手动取消后不会被她自动加回');
+  cfg.memoryEnabled = false;
+  const extra = world.store.add({ kind: 'episode', text: '和朋友在山顶看了一次云海' }).card;
+  thoughts.push(suggestion('extra', extra.id, extra.text));
+  writeThoughts();
+  await tick();
+  ok(!extra.keepLongTerm && !hooks.keepSuggestions().length, '32) 记忆关闭时不处理');
+  cfg.memoryEnabled = true;
+  await tick();
+  ok(extra.keepLongTerm === true && hooks.keepSuggestions().some(({ id }) => id === 'extra'), '32) 重新开启后补上');
+  world.store.revise(sea.id, '周末改成了在海边看日落');
+  await tick();
+  ok(hooks.keepSuggestions().every(({ id }) => id !== 'sea'), '32) 改口后旧建议不再出现在记录里');
+  thoughts.pop();
+  writeThoughts();
+  ok(hooks.keepSuggestions().every(({ id }) => id !== 'extra'), '32) 想法撤回后记录里不再显示');
 }
 
 console.log(bad ? `\n${bad} 项失败` : '\n全部通过');

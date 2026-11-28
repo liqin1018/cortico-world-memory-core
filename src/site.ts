@@ -16,6 +16,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, normalize, resolve, sep } from 'node:path';
 import type { Card, CoreState, PlanItem, RawEntry } from './store.ts';
 import type { DocFile } from './workspace.ts';
+import type { MemoryReview } from './review.ts';
 
 const MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -76,7 +77,7 @@ export interface HealthReport {
   raw: { lines: number; archivedDays: number; archivedLines: number };
   backup: { count: number; latest: string | null; dir: string };
   /** 冷层：沉下去多少、还能再沉多少、门槛多少天。 */
-  chill: { cold: number; eligible: number; afterDays: number };
+  chill: { cold: number; eligible: number; afterDays: number; reviewLimit: number };
   deadIds: string[];
   coldIds: string[];
 }
@@ -87,6 +88,16 @@ export interface ImportReport {
   plans: { added: number; skipped: number };
   state: { watermark: number };
   warnings: string[];
+}
+
+export interface KeepSuggestion {
+  id: string;
+  ts: string;
+  reason: string;
+  cardId: string;
+  text: string;
+  cold: boolean;
+  applied: boolean;
 }
 
 export interface SiteHooks {
@@ -108,7 +119,14 @@ export interface SiteHooks {
   archiveSearch(q: string, days: number, limit: number): RawEntry[];
   /** 删掉一条原文（热数据或归档）。 */
   deleteTurn(cursor: number): boolean;
+  sourceContext(id: string): RawEntry[];
+  fishPage(before?: number): { rows: Pick<RawEntry, 'cursor' | 'ts' | 'text'>[]; before: number | null };
+  removeTurns(owner: number[], fish: number[]): { removed: number; hidden: number };
   /** 把记忆沉到冷层 / 从冷层捞回来。 */
+  chillPreview(): Array<Pick<Card, 'id' | 'text' | 'kind' | 'weight'> & { lastActivityAt: string; idleDays: number; stamp: string }>;
+  assessChill: MemoryReview['assess'];
+  applyChillReview: MemoryReview['apply'];
+  keepSuggestions(): KeepSuggestion[];
   chillCards(ids: string[]): number;
   warmCards(ids: string[]): number;
   patchState(input: Record<string, unknown>): CoreState;
@@ -190,15 +208,15 @@ export class MemorySite {
 
     if (path.startsWith('/api/')) return this.api(req, rsp, url, path);
 
-    // 原页面和新版页面共用同一个本地站点与令牌，方便并排对比。
-    if (path === '/next' || path === '/next/') {
-      if (req.method !== 'GET' && req.method !== 'HEAD') return this.text(rsp, 405, 'method not allowed');
-      return this.sendFile(rsp, 'next.html');
-    }
-
     // 无域名、无认证：只服务本机，禁止被 iframe 之外的地方引用
     if (req.method !== 'GET' && req.method !== 'HEAD') return this.text(rsp, 405, 'method not allowed');
-    const file = path === '/' ? 'index.html' : path.replace(/^\/+/, '');
+    if (['/', '/index.html', '/next', '/next/'].includes(path)) return this.sendFile(rsp, 'next.html');
+    if (['/observatory', '/observatory/', '/observatory/index.html'].includes(path)) {
+      if (!url.searchParams.has('view')) url.searchParams.set('view', 'galaxy');
+      rsp.writeHead(302, { location: `/next${url.search}`, 'cache-control': 'no-store' });
+      return rsp.end();
+    }
+    const file = path.replace(/^\/+/, '');
     return this.sendFile(rsp, file);
   }
 
@@ -268,12 +286,29 @@ export class MemorySite {
       const ids = Array.isArray(body.ids) ? (body.ids as unknown[]).map((x) => String(x)) : [];
       return this.json(rsp, 200, { removed: this.hooks.purgeCards(ids) });
     }
+    if (path === '/api/chill' && req.method === 'GET') {
+      return this.json(rsp, 200, this.hooks.chillPreview());
+    }
+    if (path === '/api/chill/review' || path === '/api/chill/review/apply') {
+      if (req.method !== 'POST') return this.text(rsp, 405, 'method not allowed');
+      const body = await this.body(req);
+      return this.json(rsp, 200, path === '/api/chill/review'
+        ? await this.hooks.assessChill(body.refs)
+        : this.hooks.applyChillReview(body.id, body.selected));
+    }
+    if (path === '/api/keep-suggestions') {
+      if (req.method !== 'GET') return this.text(rsp, 405, 'method not allowed');
+      return this.json(rsp, 200, this.hooks.keepSuggestions());
+    }
     if (path === '/api/chill' || path === '/api/warm') {
       if (req.method !== 'POST') return this.text(rsp, 405, 'method not allowed');
       const body = await this.body(req);
+      if (path === '/api/chill') {
+        const ids = Array.isArray(body.ids) ? body.ids.filter((id): id is string => typeof id === 'string' && id.length > 0) : [];
+        return this.json(rsp, 200, { changed: ids.length ? this.hooks.chillCards(ids) : 0 });
+      }
       const ids = Array.isArray(body.ids) ? (body.ids as unknown[]).map((x) => String(x)) : [];
-      // 不带 ids 就是「全部符合条件的」：冷层一键沉、一键回暖
-      const n = path === '/api/chill' ? this.hooks.chillCards(ids) : this.hooks.warmCards(ids);
+      const n = this.hooks.warmCards(ids);
       return this.json(rsp, 200, { changed: n });
     }
     if (path === '/api/health' && req.method === 'GET') {
@@ -284,6 +319,18 @@ export class MemorySite {
       const days = Number(url.searchParams.get('days') ?? 90) || 90;
       const limit = Number(url.searchParams.get('limit') ?? 40) || 40;
       return this.json(rsp, 200, q ? this.hooks.archiveSearch(q, days, limit) : []);
+    }
+    if (path === '/api/source-context' && req.method === 'GET') return this.json(rsp, 200, this.hooks.sourceContext(url.searchParams.get('card') ?? ''));
+    if (path === '/api/turns/fish' && req.method === 'GET') {
+      const before = url.searchParams.has('before') ? Number(url.searchParams.get('before')) : undefined;
+      if (before !== undefined && (!Number.isSafeInteger(before) || before < 1)) return this.json(rsp, 400, { error: '无效的历史位置' });
+      return this.json(rsp, 200, this.hooks.fishPage(before));
+    }
+    if (path === '/api/turns/remove' && req.method === 'POST') {
+      const { owner, fish } = await this.body(req);
+      const ids = (v: unknown): v is number[] => Array.isArray(v) && v.length <= 4000 && v.every(n => Number.isSafeInteger(n) && n >= 0);
+      if (!ids(owner) || !ids(fish)) return this.json(rsp, 400, { error: '请选择有效的记录' });
+      return this.json(rsp, 200, this.hooks.removeTurns([...new Set(owner)], [...new Set(fish)]));
     }
     const turnMatch = /^\/api\/turns\/(\d{1,12})$/.exec(path);
     if (turnMatch && req.method === 'DELETE') {

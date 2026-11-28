@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MemoryCoreWorld } from '../src/world.ts';
 import { MEMORY_CORE_DEFAULTS } from '../src/config.ts';
+import type { CardStore } from '../src/store.ts';
 
 let bad = 0;
 let total = 0;
@@ -38,7 +39,7 @@ await world.start({
 const tools = world.tools();
 const call = async (name: string, args: Record<string, unknown>) =>
   String(await tools.find((t) => t.name === name)!.handler(args));
-const store = (world as unknown as { store: { all(): Array<Record<string, unknown>>; find(id: string): Record<string, unknown> } }).store;
+const store = (world as unknown as { store: CardStore }).store;
 
 const wrote = await call('mcore_write', { kind: 'fact', text: '主人让我叫他月，我们是私聊一对一的搭子。', weight: 0.5 });
 const first = store.all()[0] as { id: string; text: string; weight: number; status: string };
@@ -70,6 +71,25 @@ ok(after.dueAt.startsWith('2026-11-23') && (after.remindCount ?? 0) === 0, '09) 
 
 const miss = await call('mcore_update', { id: 'deadbeef', weight: 0.5 });
 ok(miss.includes('找不到'), '10) 找不到的 id 会明说');
+
+const keep = await call('mcore_write', { kind: 'episode', text: '旧版观星手记，记录四月第一次登山', keepLongTerm: true, weight: 0.2 });
+const kept = store.active().find((card) => keep.includes(card.id.slice(0, 8)))!;
+ok(kept.keepLongTerm === true && kept.weight === 0.2, '11) 新写支持长期保留，不抬权重');
+await call('mcore_write', { kind: kept.kind, text: kept.text, weight: 0.2 });
+ok(kept.keepLongTerm === true, '11) 重复写入没传标记，不取消长期保留');
+const edit = await call('mcore_update', { id: kept.id, text: '登山日期更正为五月，第一次在山顶观星' });
+const replacement = store.active().find((card) => edit.includes(card.id.slice(0, 8)))!;
+ok(replacement.keepLongTerm === true && kept.status === 'retired', '12) 工具改口继承长期保留');
+const rewrite = await call('mcore_write', { kind: 'episode', text: '五月初的首次登山是在石门峰', closes: replacement.id, weight: 0.2 });
+const successor = store.active().find((card) => rewrite.includes(card.id.slice(0, 8)))!;
+ok(successor.keepLongTerm === true, '12) 工具用 closes 接替时也继承长期保留');
+const cancelled = await call('mcore_update', { id: successor.id, text: '五月初去的是北坡步道', keepLongTerm: false });
+const unkept = store.active().find((card) => cancelled.includes(card.id.slice(0, 8)))!;
+ok(!unkept.keepLongTerm && successor.keepLongTerm === true, '13) 正文改口时显式取消只作用于新版');
+await call('mcore_update', { id: unkept.id, keepLongTerm: true });
+ok(unkept.keepLongTerm === true, '13) 工具可原地设为长期保留');
+await call('mcore_update', { id: unkept.id, keepLongTerm: false });
+ok(!unkept.keepLongTerm && unkept.status === 'active', '13) 取消只改标记，不删除');
 
 await world.stop();
 console.log(bad ? `\n${bad} 项失败（共 ${total}）` : `\n全部通过（共 ${total} 项）`);

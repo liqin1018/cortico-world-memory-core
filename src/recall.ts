@@ -222,6 +222,10 @@ export interface RankOptions {
    * 只靠 requireHit 的话「今天好累」能把半库都捞上来。
    */
   minBigrams?: number;
+  /** 额外的同义词组，来自配置；内置表之外再补。 */
+  synonyms?: string;
+  /** 召回索引缓存键；同一批卡和筛选条件可复用索引。 */
+  cacheKey?: string;
 }
 
 export interface ScoredCard {

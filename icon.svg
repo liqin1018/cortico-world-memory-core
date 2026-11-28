@@ -1,32 +1,38 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="记忆核心">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#1b1e1c"/>
-      <stop offset="1" stop-color="#101211"/>
-    </linearGradient>
-    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#2fd59b" stop-opacity="0.30"/>
-      <stop offset="1" stop-color="#2fd59b" stop-opacity="0"/>
+    <radialGradient id="bg" cx="35%" cy="22%" r="100%">
+      <stop offset="0" stop-color="#173247"/>
+      <stop offset=".55" stop-color="#0a1724"/>
+      <stop offset="1" stop-color="#060d15"/>
     </radialGradient>
+    <radialGradient id="core" cx="42%" cy="38%" r="62%">
+      <stop offset="0" stop-color="#fffaf0"/>
+      <stop offset=".28" stop-color="#ffe3b5"/>
+      <stop offset=".7" stop-color="#f0b978" stop-opacity=".88"/>
+      <stop offset="1" stop-color="#d78d57" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="arm" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#79e5d5" stop-opacity="0"/>
+      <stop offset=".38" stop-color="#79e5d5" stop-opacity=".95"/>
+      <stop offset="1" stop-color="#6f9fff" stop-opacity=".18"/>
+    </linearGradient>
+    <filter id="blur"><feGaussianBlur stdDeviation="5"/></filter>
+    <filter id="soft"><feGaussianBlur stdDeviation="2.2"/></filter>
   </defs>
-
-  <rect width="256" height="256" rx="56" fill="url(#bg)"/>
-  <rect x="1.5" y="1.5" width="253" height="253" rx="54.5" fill="none" stroke="#2f3431" stroke-width="3"/>
-  <circle cx="128" cy="124" r="92" fill="url(#glow)"/>
-
-  <g stroke="#3b413e" stroke-width="9" stroke-linecap="round">
-    <path d="M128 124 L74 76"/>
-    <path d="M128 124 L188 82"/>
-    <path d="M128 124 L68 168"/>
-    <path d="M128 124 L180 176"/>
+  <rect width="256" height="256" rx="58" fill="url(#bg)"/>
+  <rect x="1.5" y="1.5" width="253" height="253" rx="56.5" fill="none" stroke="#29465c" stroke-width="3"/>
+  <g transform="rotate(-24 128 128)">
+    <ellipse cx="128" cy="130" rx="88" ry="31" fill="none" stroke="#6f9fff" stroke-width="3" opacity=".28"/>
+    <ellipse cx="128" cy="130" rx="66" ry="22" fill="none" stroke="#79e5d5" stroke-width="5" opacity=".34" filter="url(#soft)"/>
+    <path d="M44 145 C73 96 142 76 210 107" fill="none" stroke="url(#arm)" stroke-width="11" stroke-linecap="round" opacity=".82"/>
+    <path d="M58 111 C94 80 166 79 207 124" fill="none" stroke="#87b8ff" stroke-width="4" stroke-linecap="round" opacity=".35"/>
+    <path d="M62 157 C108 129 173 135 203 154" fill="none" stroke="#72d9cc" stroke-width="5" stroke-linecap="round" opacity=".36"/>
   </g>
-
-  <circle cx="74" cy="76" r="13" fill="#64b8ad"/>
-  <circle cx="188" cy="82" r="11" fill="#91b99d"/>
-  <circle cx="68" cy="168" r="11" fill="#c4a372"/>
-  <circle cx="180" cy="176" r="13" fill="#78cbae"/>
-
-  <circle cx="128" cy="124" r="27" fill="#0d1f19"/>
-  <circle cx="128" cy="124" r="22" fill="#2fd59b"/>
-  <circle cx="120" cy="116" r="7" fill="#8ff0cd" opacity="0.55"/>
+  <circle cx="128" cy="126" r="49" fill="url(#core)" filter="url(#blur)" opacity=".82"/>
+  <circle cx="128" cy="126" r="22" fill="url(#core)"/>
+  <circle cx="124" cy="120" r="6" fill="#fffdf5" opacity=".9"/>
+  <circle cx="67" cy="144" r="7" fill="#79e5d5"/>
+  <circle cx="186" cy="104" r="5.5" fill="#a8c8ff"/>
+  <circle cx="168" cy="166" r="5" fill="#f0c87f"/>
+  <circle cx="91" cy="88" r="4" fill="#c3acfa"/>
 </svg>

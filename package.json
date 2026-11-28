@@ -1,8 +1,8 @@
 {
   "name": "cortico-world-memory-core",
-  "version": "0.26.1",
+  "version": "0.27.0",
   "type": "module",
-  "description": "四个工具写卡、查卡、改状态、排日程，改口不覆盖。每轮自动把 2 条相关旧记忆推到眼前，不用模型自己查；搜索分「对得上 / 可能沾边」两档。冷层收走三个月没想起的流水账，不删、可回暖。3D 星图一眼看完整个库。常驻约 1,000 token，本地不联网，MIT。\n\nQQ 交流群：745879632",
+  "description": "聊过的重要事，下次还能接上。记忆核心会在聊天时带回相关旧记忆；打开 3D「记忆星河」搜索、筛选、点星查档案，有出处时还能核对原话。重要的事可长期保留，暂时用不到的记忆沉到冷层也找得回。五个工具覆盖写入、改口、召回、状态和日程。\n\nQQ 交流群：745879632",
   "keywords": [
     "cortico-world",
     "cortico",
@@ -31,11 +31,11 @@
     "locales": {
       "zh": {
         "displayName": "记忆核心",
-        "description": "四个工具写卡、查卡、改状态、排日程，改口不覆盖。每轮自动把 2 条相关旧记忆推到眼前，不用模型自己查；搜索分「对得上 / 可能沾边」两档。冷层收走三个月没想起的流水账，不删、可回暖。3D 星图一眼看完整个库。常驻约 1,000 token，本地不联网，MIT。\n\nQQ 交流群：745879632"
+        "description": "聊过的重要事，下次还能接上。记忆核心会在聊天时带回相关旧记忆；打开 3D「记忆星河」搜索、筛选、点星查档案，有出处时还能核对原话。重要的事可长期保留，暂时用不到的记忆沉到冷层也找得回。五个工具覆盖写入、改口、召回、状态和日程。\n\nQQ 交流群：745879632"
       },
       "en": {
         "displayName": "Memory Core",
-        "description": "Four tools: write a card, look one up, change its state, schedule. Corrections never overwrite - the old card is superseded. Every turn it pushes two relevant old memories to the front, so the model never has to search; lookup comes in two tiers, exact and maybe-related. A cold tier carries off ledgers untouched for three months - nothing is deleted, and they can be warmed back. A 3D star map shows the whole store at a glance. About 1,000 tokens resident, fully local, MIT.\n\nQQ group: 745879632"
+        "description": "Important things you talked about, still there when they matter. Memory Core brings relevant memories back into chat, and its 3D Memory Galaxy lets you search, filter, inspect each memory and check the source quote when one exists. Keep important cards forever; cold memories stay searchable. Five tools cover writing, updating, recall, state and plans.\n\nQQ group: 745879632"
       }
     },
     "tags": [
@@ -47,10 +47,10 @@
     "describe": "./describe.json",
     "icon": "./icon.svg",
     "screenshots": [
-      "assets/screenshots/graph.png",
-      "assets/screenshots/table.png",
-      "assets/screenshots/timeline.png",
-      "assets/screenshots/maintenance.png"
+      "assets/screenshots/galaxy.png",
+      "assets/screenshots/detail.png",
+      "assets/screenshots/turns.png",
+      "assets/screenshots/health.png"
     ]
   },
   "files": [
@@ -61,6 +61,9 @@
     "webui/next.html",
     "webui/next.css",
     "webui/next.js",
+    "webui/atlas.css",
+    "webui/turns.css",
+    "webui/starfield",
     "assets",
     "ENV_PROMPT.md",
     "describe.json",
@@ -73,6 +76,6 @@
     "access": "public"
   },
   "scripts": {
-    "test": "node --experimental-transform-types --no-warnings tools/test-store.ts && node --experimental-transform-types --no-warnings tools/test-world.ts && node --experimental-transform-types --no-warnings tools/test-capture.ts && node --experimental-transform-types --no-warnings tools/test-upgrade.ts && node --experimental-transform-types --no-warnings tools/test-urge.ts && node --experimental-transform-types --no-warnings tools/test-delete.ts && node --experimental-transform-types --no-warnings tools/test-remind.ts && node --experimental-transform-types --no-warnings tools/test-update.ts && node --experimental-transform-types --no-warnings tools/test-recall.ts && node --experimental-transform-types --no-warnings tools/test-site-auth.ts && node --experimental-transform-types --no-warnings tools/audit-webui.ts"
+    "test": "node --experimental-transform-types --no-warnings tools/test-review.ts && node --experimental-transform-types --no-warnings tools/test-store.ts && node --experimental-transform-types --no-warnings tools/test-world.ts && node --experimental-transform-types --no-warnings tools/test-capture.ts && node --experimental-transform-types --no-warnings tools/test-upgrade.ts && node --experimental-transform-types --no-warnings tools/test-urge.ts && node --experimental-transform-types --no-warnings tools/test-delete.ts && node --experimental-transform-types --no-warnings tools/test-remind.ts && node --experimental-transform-types --no-warnings tools/test-update.ts && node --experimental-transform-types --no-warnings tools/test-recall.ts && node --experimental-transform-types --no-warnings tools/test-site-auth.ts && node --experimental-transform-types --no-warnings tools/audit-webui.ts"
   }
 }

@@ -69,8 +69,13 @@ export interface MemoryCoreConfig {
   preactivateLines: number;
   /** 额外的同义词组，`快递=包裹,取件`，用分号隔开。内置表之外再补。 */
   synonyms: string;
+  /** 对方开口时，把「自我意识」插件独处时写下的那一句带进上下文。 */
+  shareSelfThought: boolean;
+  /** 把她独处时特别在意的那些（重要度 8 以上）写成 self 卡片，进星图。 */
+  absorbSelfThought: boolean;
   /** 多久没被想起就沉到冷层（天）。0 = 关闭自动分层。 */
   chillAfterDays: number;
+  reviewModel: string;
   /** 每隔多少分钟把状态作为一条事件投递一次（0 = 不投递，最省）。 */
   contextEveryMin: number;
   /** 夜间是否唤醒一轮让角色整理记忆（会多一次完整请求）。 */
@@ -120,7 +125,7 @@ export const MEMORY_CORE_DEFAULTS: MemoryCoreConfig = {
   captureTurns: true,
   // 真实 senderKey 长这样：private:1940008084（QQ 私聊）、desktop-pet.chat（桌宠对话）。
   // 老默认值一个都匹配不上，导致原文库一直是 0 行 —— 改这个 regex 前先看一遍 data/runs/*/events.jsonl。
-  captureSenders: '^(desktop-pet\\.(chat|message|answer|voice)|private:|qq\\.private\\.|qq-official\\.c2c[.:]|starpost\\.private\\.)',
+  captureSenders: '^(desktop-pet\\.(chat|text|message|answer|voice)|private:|qq\\.private\\.|qq-official\\.c2c[.:]|starpost\\.private\\.)',
   captureAll: false,
   captureMinLength: 4,
   rawRetentionDays: 14,
@@ -136,6 +141,7 @@ export const MEMORY_CORE_DEFAULTS: MemoryCoreConfig = {
   /** 把她独处时特别在意的那些（重要度 8 以上）写成 self 卡片，进星图。 */
   absorbSelfThought: true,
   chillAfterDays: 30,
+  reviewModel: '',
   contextEveryMin: 0,
   nightlyConsolidate: true,
   nightlyHour: 3,
@@ -172,7 +178,7 @@ const RAW_GROUP: ConfigGroup = {
   schema: {
     type: 'object',
     title: '记忆核心',
-    description: '卡片 + 4 个工具 + 一段提示词。装好后角色会自己往里写，也在你开口时自动带出几条旧的。第一次启动会把旧插件的记忆只读导入一次，原文件不动。',
+    description: '卡片 + 5 个工具 + 一段提示词。装好后角色会自己往里写，也在你开口时自动带出几条旧的。第一次启动会把旧插件的记忆只读导入一次，原文件不动。',
     properties: {
       'worlds.memory-core.proactiveEnabled': {
         type: 'boolean',
@@ -259,7 +265,7 @@ const RAW_GROUP: ConfigGroup = {
       'worlds.memory-core.captureAll': {
         type: 'boolean',
         title: '所有人说的话都记',
-        description: '关着只记白名单里的人（默认），打开后群里其他人、以及你自己发的也会落盘。落盘只影响原文库，不增加每轮成本。',
+        description: '关着只记白名单里的人（默认），打开后也采集其他来源。桌宠自己的发言和发送回执仍排除；要看鱼的回复，请在原文页勾选「鱼说的」。',
         default: false,
       },
       'worlds.memory-core.captureSenders': {
@@ -285,8 +291,20 @@ const RAW_GROUP: ConfigGroup = {
         description: '排序时参考「上次被想起的时间」：长期没被召回、权重又低的卡排到后面。关掉就退回只看关键词、标签和权重。',
       },
       'worlds.memory-core.preactivateLines': num('每轮主动想起几条', '按对方刚说的话自动带出几条旧记忆，不用模型自己去查。0 = 关。每条约 20 字，默认 2 条。', 0, 3, '条'),
+      'worlds.memory-core.synonyms': {
+        type: 'string',
+        title: '额外同义词',
+        description: '内置词表之外再补，格式「快递=包裹,取件；外卖=送餐」，用分号隔开多组。改完立即生效。',
+        'x-hot': true,
+      },
       'worlds.memory-core.chillAfterDays': num('多久没想起就沉到冷层', '超过这个天数没被用过的低权重「经历/临时」记忆会沉到冷层：不再主动想起、不占「最近」，但搜索仍能找到，可一键回暖。事实、自我和未完成的承诺不会被沉。**沉下去不是删除**：搜索仍找得到，只是在星图上退到冷层；要真删去卡片详情里删。0 = 关闭。', 0, 3650, '天'),
       'worlds.memory-core.contextEveryMin': num('状态投递间隔', '每隔这么多分钟把「我在做什么」推到上下文里。0 = 不推（默认，最省）；推一次约 60 token，但每轮都在历史里。', 0, 240, '分钟'),
+      'worlds.memory-core.reviewModel': {
+        type: 'string',
+        title: '整理建议的本机 Ollama 模型',
+        description: '已下载的本机模型名。留空关闭。只在你勾选卡片并点击评估时调用（最多 6 张），不会发送对话原文。',
+        'x-hot': true,
+      },
       'worlds.memory-core.nightlyConsolidate': {
         type: 'boolean',
         title: '夜间整理',
@@ -362,6 +380,7 @@ const SETTINGS_ORDER = [
   'worlds.memory-core.recallMaxChars',
   'worlds.memory-core.recallUseAging',
   'worlds.memory-core.chillAfterDays',
+  'worlds.memory-core.reviewModel',
   'worlds.memory-core.rawRetentionDays',
   'worlds.memory-core.rawArchiveDays',
   'worlds.memory-core.captureBackfill',

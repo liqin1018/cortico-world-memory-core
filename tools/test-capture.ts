@@ -8,6 +8,25 @@ import { join } from 'node:path';
 import { MemoryCoreWorld, senderLabel } from '../src/world.ts';
 import { MEMORY_CORE_DEFAULTS } from '../src/config.ts';
 import { RawLog } from '../src/store.ts';
+import assert from 'node:assert/strict';
+import type { SiteHooks } from '../src/site.ts';
+
+for (const daysAgo of [1, 12]) {
+  const log = new RawLog(mkdtempSync(join(tmpdir(), 'mcore-context-')), 7, 90);
+  const noon = new Date();
+  noon.setDate(noon.getDate() - daysAgo);
+  noon.setHours(12, 0, 0, 0);
+  const entries = [1, 2, 3, 4, 5, 6, 7, 8, 9].map(cursor => ({ cursor,
+    ts: new Date(+noon + (cursor === 9 ? 45 : cursor) * 60_000).toISOString(),
+    sender: cursor === 5 ? 'desktop-pet.self' : cursor === 3 ? 'private:2' : 'desktop-pet.chat', text: `示例 ${cursor}` }));
+  log.add(entries);
+  const anchor = entries[3];
+  assert.deepEqual(log.sourceContext(anchor).map(row => row.cursor), [1, 2, 4, 6, 7]);
+  assert.deepEqual(log.sourceContext({ ...anchor, ts: entries[1].ts }), []);
+  assert.deepEqual(log.sourceContext(entries[4]), []);
+  assert.equal(log.remove(anchor.cursor), true);
+  assert.deepEqual(log.sourceContext(anchor), []);
+}
 
 const OLD = '^(starpost\\.private\\.|qq\\.|desktop-pet\\.message)';
 const EXPECT = 6;
@@ -65,6 +84,35 @@ function boot(over: Record<string, unknown> = {}) {
 }
 
 // 1) 新默认白名单：只留下对方说的话
+{
+  const { world, dataDir } = boot({ captureAll: true, captureSenders: '.*', nightlyConsolidate: true, nightlyHour: 1 });
+  const cake = '我猜你最喜欢草莓蛋糕。';
+  const noon = new Date(); noon.setUTCHours(4, 0, 0, 0);
+  const rows = Array.from({ length: 4 }, (_, i) => ({ cursor: i + 1, ts: new Date(+noon + i).toISOString(), senderKey: 'desktop-pet.chat', text: `主人第${i + 1}句话。` }));
+  const fish = { cursor: 5, ts: new Date(+noon + 10).toISOString(), type: 'desktop-pet.self', senderKey: 'desktop-pet.self', text: cake, meta: { kind: 'say', beats: [{ text: cake }] } };
+  const host = fakeHost([...rows, fish, { ...fish, cursor: 6, meta: { ...fish.meta, kind: 'activity' } }] as typeof rows);
+  await world.start(host);
+  try {
+    const internals = world as unknown as { siteHooks(): SiteHooks; maybeNightly(now: Date): Promise<void>; probeLastUser(now: number): number; state: { lastNightlyDay?: string; nightlyPending?: { text: string } }; raw: RawLog };
+    const hooks = internals.siteHooks();
+    assert.deepEqual(hooks.fishPage().rows.map(row => row.text), [cake]);
+    assert.deepEqual(hooks.snapshot().turns.map(row => row.cursor), [1,2,3,4]);
+    assert.equal(internals.probeLastUser(Date.now() + 60_000), +noon + 3);
+    delete internals.state.lastNightlyDay;
+    await internals.maybeNightly(new Date(+noon + 1000));
+    assert.match(internals.state.nightlyPending!.text, /主人/);
+    assert.ok(!internals.state.nightlyPending!.text.includes(cake));
+    internals.raw.add([{ cursor: 9, ts: ago(30), sender: 'desktop-pet.chat', text: '以前的主人原文' }]);
+    assert.deepEqual(hooks.removeTurns([1,9], [5]), { removed: 2, hidden: 1 });
+    assert.equal(hooks.fishPage().rows.length, 0);
+    assert.equal(internals.raw.readArchive(90).length, 0);
+    assert.equal(hooks.snapshot().turns.length, 3);
+    assert.deepEqual(JSON.parse(readFileSync(join(dataDir,'memory-core','hidden-fish.json'),'utf8')), [5]);
+    assert.equal(fish.meta.beats[0].text, cake);
+    console.log('OK   鱼回复只供回看、活跃时间不变、夜间材料隔离、混合批量处理');
+  } finally { await world.stop(); }
+}
+
 {
   const { world, dataDir } = boot();
   await world.start(fakeHost(events));

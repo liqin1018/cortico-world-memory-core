@@ -10,7 +10,7 @@
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { WorldContext } from 'cortico/world.ts';
 import { MEMORY_CORE_CONFIG_GROUP, MEMORY_CORE_DEFAULTS, type MemoryCoreConfig } from './config.ts';
@@ -20,9 +20,12 @@ import {
   CardStore,
   RawLog,
   ensureDir,
+  lastMemoryTouch,
   maskSender,
   readJson,
+  writeAtomic,
   writeJson,
+  type Card,
   type CardKind,
   type CoreState,
   type PlanItem,
@@ -30,9 +33,10 @@ import {
 } from './store.ts';
 import { importLegacy } from './importer.ts';
 import { isContentToken, rankCardsScored, rankRaw, tokenize } from './recall.ts';
+import { MemoryReview, REVIEW_LIMIT, reviewStamp } from './review.ts';
 import { advance, createInitialState, moodLabel } from './state.ts';
 import { formatLocal, hmToMinutes, humanSpan, inWindow, localParts } from './time.ts';
-import { MemorySite, type HealthReport, type ImportReport, type Snapshot } from './site.ts';
+import { MemorySite, type HealthReport, type ImportReport, type KeepSuggestion, type SiteHooks, type Snapshot } from './site.ts';
 import { expandDirs, loadDocs, searchDocs } from './workspace.ts';
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
@@ -52,6 +56,14 @@ const CAPTURE_WATERMARK_VERSION = 2;
 /** 一次 range 的窗口宽度。cursor 是全局连续的，按窗口边界推进，窗口内没有匹配也能往前走。
  *  取大一点：宿主每次 range 都要遍历一遍分片，窗口太碎会让回放变成几百次全表扫描。 */
 const CAPTURE_BATCH = 2_000;
+
+function isOutboundOrReceipt(event: { senderKey?: string; type?: string; tags?: readonly string[]; text?: string; meta?: Record<string, unknown> }): boolean {
+  const kind = event.type ?? '';
+  const key = event.senderKey ?? '';
+  if (key === 'desktop-pet.self' || kind === 'desktop-pet.self' || event.meta?.dismissed === true) return true;
+  if (key.startsWith('desktop-pet.') && !/^desktop-pet\.(chat|text|message|answer|voice)$/.test(key)) return true;
+  return /\.(sent|attempt)$/.test(kind) || Boolean(event.tags?.includes('speak')) || /^准备发送\s*(?:→|->)/.test(String(event.text ?? '').trim());
+}
 
 function clip(text: string, limit: number): string {
   const s = String(text ?? '').replace(/\s+/g, ' ').trim();
@@ -138,6 +150,7 @@ export class MemoryCoreWorld implements World {
   private host: WorldHost | null = null;
   private readonly dataDir: string;
   private readonly store: CardStore;
+  private readonly review: MemoryReview;
   private readonly raw: RawLog;
   private state: CoreState;
   private plans: PlanItem[] = [];
@@ -161,6 +174,7 @@ export class MemoryCoreWorld implements World {
     this.dataDir = join(base, 'memory-core');
     ensureDir(this.dataDir);
     this.store = new CardStore(this.dataDir);
+    this.review = new MemoryReview(this.store, () => this.chillDays(), () => str(this.cfg().reviewModel, 120));
     this.raw = new RawLog(
       this.dataDir,
       Math.max(1, Number(ctx.cfg?.rawRetentionDays ?? 7)),
@@ -295,10 +309,7 @@ export class MemoryCoreWorld implements World {
       ],
       config: [MEMORY_CORE_CONFIG_GROUP],
       links: this.siteOrigin
-        ? [
-            { label: '记忆地图 · 图谱与时间线', href: this.siteOrigin, inheritTheme: true },
-            { label: '记忆核心 · 新版星系', href: `${this.siteOrigin}/next`, inheritTheme: true },
-          ]
+        ? [{ label: '打开记忆核心', href: `${this.siteOrigin}/next?view=galaxy&atlas=story`, inheritTheme: true }]
         : [],
       storage: [
         {
@@ -464,7 +475,7 @@ export class MemoryCoreWorld implements World {
     };
   }
 
-  private siteHooks() {
+  private siteHooks(): SiteHooks {
     return {
       snapshot: () => this.snapshot(),
       docs: () => this.docs(),
@@ -497,6 +508,7 @@ export class MemoryCoreWorld implements World {
           next.kind = kind;
         }
         if (patch.weight !== undefined) next.weight = num(patch.weight, 0.5, 0, 1);
+        if (typeof patch.keepLongTerm === 'boolean') next.keepLongTerm = patch.keepLongTerm;
         if (Array.isArray(patch.tags)) {
           next.tags = (patch.tags as unknown[]).map((t) => String(t).slice(0, 20)).filter(Boolean).slice(0, 8);
         }
@@ -538,12 +550,47 @@ export class MemoryCoreWorld implements World {
         return rankRaw(this.raw.readArchive(span, 20000), query, cap);
       },
       deleteTurn: (cursor: number) => this.raw.remove(cursor),
+      sourceContext: (id) => {
+        const source = this.store.find(id)?.src;
+        return source ? this.raw.sourceContext(source) : [];
+      },
+      fishPage: (before) => {
+        const hidden = new Set(readJson<number[]>(join(this.dataDir, 'hidden-fish.json'), []));
+        const events = this.host?.store?.range({ source: 'desktop-pet', senderKey: 'desktop-pet.self', limit: 200, ...(before === undefined ? {} : { toCursor: before - 1 }) }) ?? [];
+        const rows = events.flatMap(event => {
+          if (event.type !== 'desktop-pet.self' || event.meta?.kind !== 'say' || !Array.isArray(event.meta.beats) || hidden.has(event.cursor)) return [];
+          const text = event.meta.beats.map(beat => typeof beat?.text === 'string' ? beat.text : '').filter(Boolean).join('\n').trim();
+          return text ? [{ cursor: event.cursor, ts: event.ts, text }] : [];
+        });
+        return { rows, before: events.length === 200 ? events[0].cursor : null };
+      },
+      removeTurns: (owner, fish) => {
+        if (fish.length) {
+          const file = join(this.dataDir, 'hidden-fish.json');
+          if (!writeAtomic(file, JSON.stringify([...new Set([...readJson<number[]>(file, []), ...fish])]))) throw new Error('未能保存隐藏记录');
+        }
+        return { removed: this.raw.removeMany(owner), hidden: fish.length };
+      },
       mergeCards: (keepId: string, dropIds: string[]) => this.store.merge(keepId, dropIds),
       purgeCards: (ids: string[]) => this.store.purge(ids),
-      chillCards: (ids: string[]) =>
-        this.store.chill(
-          ids.length ? ids : this.store.chillEligible(this.chillDays(), Date.now()).map((c) => c.id),
-        ),
+      chillPreview: () => {
+        const now = Date.now();
+        return this.store.chillEligible(this.chillDays(), now).map((card) => {
+          const last = lastMemoryTouch(card);
+          return {
+            id: card.id, text: card.text, kind: card.kind, weight: card.weight, stamp: reviewStamp(card),
+            lastActivityAt: new Date(last).toISOString(), idleDays: Math.floor((now - last) / 86_400_000),
+          };
+        });
+      },
+      assessChill: (refs) => this.review.assess(refs),
+      applyChillReview: (id, selected) => this.review.apply(id, selected),
+      keepSuggestions: () => this.keepSuggestions(),
+      chillCards: (ids: string[]) => {
+        if (!ids.length) return 0;
+        const selected = new Set(ids);
+        return this.store.chill(this.store.chillEligible(this.chillDays()).filter((card) => selected.has(card.id)).map((card) => card.id));
+      },
       warmCards: (ids: string[]) => this.store.warm(ids.length ? ids : this.store.cold().map((c) => c.id)),
       patchState: (input: Record<string, unknown>) => {
         if (input.energy !== undefined) this.state.energy = num(input.energy, this.state.energy, 0, 100);
@@ -622,7 +669,7 @@ export class MemoryCoreWorld implements World {
     const day = (ts: string) => formatLocal(ts, this.tz()).slice(0, 10);
     // 被用过 = 工具召回 + 每轮预激活。只算前者会把「系统主动想起过」的卡误判成死卡
     const touched = (c: { uses?: number; primedCount?: number }) => (c.uses || 0) + (c.primedCount || 0);
-    const dead = live.filter((c) => touched(c) === 0 && now - Date.parse(c.createdAt) > 7 * 86_400_000);
+    const dead = live.filter((c) => !c.keepLongTerm && touched(c) === 0 && now - Date.parse(c.createdAt) > 7 * 86_400_000);
     const count = new Map<string, number>();
     for (const c of live) {
       const d = day(c.createdAt);
@@ -676,6 +723,7 @@ export class MemoryCoreWorld implements World {
         cold: this.store.cold().length,
         eligible: this.store.chillEligible(this.chillDays(), now).length,
         afterDays: this.chillDays(),
+        reviewLimit: str(this.cfg().reviewModel, 120) ? REVIEW_LIMIT : 0,
       },
       deadIds: dead.map((c) => c.id),
       coldIds: this.store.cold().map((c) => c.id),
@@ -823,6 +871,7 @@ export class MemoryCoreWorld implements World {
     }
     const doneProvided = typeof args.done === 'boolean';
     const done = doneProvided ? Boolean(args.done) : card.done;
+    const keepLongTerm = typeof args.keepLongTerm === 'boolean' ? args.keepLongTerm : undefined;
 
     // 正文变了：写新卡接替，旧卡留档（不抹掉「当时是怎么记的」）
     if (text && text !== card.text) {
@@ -834,10 +883,12 @@ export class MemoryCoreWorld implements World {
         dueAt,
         source: 'tool',
         origin: 'tool',
+        keepLongTerm,
         ...(card.src ? { src: card.src } : {}),
       });
       if (card.kind === 'promise') this.store.close(card.id);
-      this.store.supersede(card.id, res.card);
+      if (res.card.id === card.id && keepLongTerm === false) this.store.update(card.id, { keepLongTerm: false });
+      this.store.supersede(card.id, res.card, keepLongTerm !== false);
       try {
         this.host?.log?.info?.('[memory-core] 改口', { from: card.id.slice(0, 8), to: res.card.id.slice(0, 8) });
       } catch {
@@ -852,6 +903,7 @@ export class MemoryCoreWorld implements World {
     if (has('tags')) patch.tags = [...tags];
     if (dueProvided) patch.dueAt = dueAt;
     if (doneProvided) patch.done = done;
+    if (keepLongTerm !== undefined) patch.keepLongTerm = keepLongTerm;
     // 截止时间或完成状态变了：提醒重新计数，别拿旧的「已提醒 6 次」把它压死
     if (dueProvided || doneProvided) {
       patch.remindedAt = undefined;
@@ -900,6 +952,7 @@ export class MemoryCoreWorld implements World {
       dueAt,
       source: 'tool',
       origin: 'tool',
+      keepLongTerm: args.keepLongTerm === true,
       ...(src ? { src } : {}),
     });
     let extra = '';
@@ -973,7 +1026,7 @@ export class MemoryCoreWorld implements World {
     return best;
   }
 
-  private findCard(prefix: string): { id: string; kind: string } | undefined {
+  private findCard(prefix: string): Card | undefined {
     if (!prefix) return undefined;
     return this.store.find(prefix) ?? this.store.all().find((c) => c.id.startsWith(prefix)) ?? undefined;
   }
@@ -1003,13 +1056,16 @@ export class MemoryCoreWorld implements World {
     if (idArg) return this.handleSource(idArg);
     const query = str(args.query, 200);
     const mode = String(args.mode ?? (query ? 'search' : 'recent'));
+    const searching = mode === 'search';
+    if (searching && !tokenize(query).length) return '搜索需要有效的关键词。';
     const limit = num(args.limit, Number(this.cfg().recallLimit) || 5, 1, 12);
     const maxChars = num(this.cfg().recallMaxChars, 600, 120, 2000);
     const tz = this.tz();
     const lines: string[] = [];
     const push = (line: string) => {
-      if (lines.join('\n').length > maxChars) return;
+      if (lines.join('\n').length > maxChars) return false;
       lines.push(line);
+      return true;
     };
 
     if (mode === 'open') {
@@ -1042,8 +1098,8 @@ export class MemoryCoreWorld implements World {
       return out.join('\n').slice(0, maxChars + 40);
     }
 
-    const ranked = rankCardsScored(mode === 'search' ? this.store.active() : this.store.recallable(), {
-      query: mode === 'search' ? query : undefined,
+    const ranked = rankCardsScored(searching ? this.store.active() : this.store.recallable(), {
+      query: searching ? query : undefined,
       kind: str(args.kind, 20) || undefined,
       days: num(args.days, 0, 0, 3650) || undefined,
       limit,
@@ -1054,7 +1110,7 @@ export class MemoryCoreWorld implements World {
     const cards = ranked.map((x) => x.card);
     const strongIds = new Set(ranked.filter((x) => x.tier === 'strong').map((x) => x.card.id));
 
-    if (mode === 'search' && query) {
+    if (searching) {
       const hits = rankRaw(this.raw.all(), query, Math.max(1, Math.min(3, limit)));
       for (const hit of hits) {
         const from = senderLabel(hit.sender);
@@ -1082,25 +1138,27 @@ export class MemoryCoreWorld implements World {
       const mark = when ? ` ↩${when}` : '';
       const cold = card.coldAt ? '❄' : '';
       // 解释一下为什么它被召回：模型能判断是字面对上，还是同义词补进来的
-      const hit = mode === 'search' ? hitMap.get(card.id) ?? [] : [];
+      const hit = searching ? hitMap.get(card.id) ?? [] : [];
       const why = hit.length ? ` 〔${hit.join('+')}〕` : '';
       // 行首这 8 位就是 id：改口/作废时要用它传给 mcore_write 的 closes
-      return `· ${card.id.slice(0, 8)} ${cold}${formatLocal(card.createdAt, tz).slice(5)} ${clip(card.text, 110)}${tag}${mark}${why}`;
+      const summary = card.summaryOf?.length ? '〔提炼〕' : '';
+      return `· ${card.id.slice(0, 8)} ${cold}${formatLocal(card.createdAt, tz).slice(5)} ${summary}${clip(card.text, 110)}${tag}${mark}${why}`;
     };
 
     // 漏检记录：本地留一份，用来补同义词表；同一条查询 10 分钟内只记一次
-    if (mode === 'search' && query && !ranked.some((x) => x.tier === 'strong')) {
+    if (searching && !strongIds.size) {
       this.logMiss(query, str(args.kind, 20) || undefined);
     }
 
     // 搜出来的分两档：真对得上的，和只是靠权重/新鲜度浮上来的。
     // 不分档的话，模型会把「有点像」当成「就是」，这也是它编故事的起点。
-    if (mode === 'search' && query && cards.length) {
+    const usedIds: string[] = [];
+    if (searching && cards.length) {
       const strong = cards.filter((c) => strongIds.has(c.id));
       const weak = cards.filter((c) => !strongIds.has(c.id));
       if (strong.length) {
         push('【对得上】');
-        for (const card of strong) push(cardLine(card));
+        for (const card of strong) if (push(cardLine(card))) usedIds.push(card.id);
         if (weak.length) {
           push('【可能沾边，别当准】');
           for (const card of weak) push(cardLine(card));
@@ -1111,9 +1169,9 @@ export class MemoryCoreWorld implements World {
         for (const card of weak.slice(0, 2)) push(cardLine(card));
       }
     } else {
-      for (const card of cards) push(cardLine(card));
+      for (const card of cards) if (push(cardLine(card))) usedIds.push(card.id);
     }
-    this.store.touch(cards.map((c) => c.id));
+    this.store.touch(usedIds);
     return lines.length ? lines.join('\n') : '没有找到相关的记忆。';
   }
 
@@ -1313,6 +1371,7 @@ export class MemoryCoreWorld implements World {
       );
       this.pruneDeletedThoughts();
       this.absorbThoughts(now);
+      this.absorbKeepSuggestions();
       await this.maybeContext(now);
       await this.maybePreactivate(now);
       await this.maybeRemind(now);
@@ -1343,6 +1402,7 @@ export class MemoryCoreWorld implements World {
       '^(starpost\\.private\\.|qq\\.|desktop-pet\\.message)',
       '^(desktop-pet\\.(chat|message|answer|voice)|private:|qq\\.private\\.|starpost\\.private\\.)',
     ];
+    legacy.push('^(desktop-pet\\.(chat|message|answer|voice)|private:|qq\\.private\\.|qq-official\\.c2c[.:]|starpost\\.private\\.)');
     const pattern = !raw || legacy.includes(raw) ? MEMORY_CORE_DEFAULTS.captureSenders : raw;
     try {
       return new RegExp(pattern);
@@ -1399,6 +1459,7 @@ export class MemoryCoreWorld implements World {
         text: string;
         type?: string;
         tags?: readonly string[];
+        meta?: Record<string, unknown>;
       }[] = [];
       try {
         events = host.store.range({ fromCursor: from + 1, toCursor: to, origin: 'external' });
@@ -1408,14 +1469,7 @@ export class MemoryCoreWorld implements World {
       scanned += events.length;
       for (const e of events) {
         const key = e.senderKey ?? '';
-        const kind = String(e.type ?? '');
-        const tags = Array.isArray(e.tags) ? e.tags : [];
-        // 方向过滤：qq-official 收发共用同一个 senderKey，只能看 type / tags。
-        // 自己说出去的回执带 speak 标签或 *.sent / *.attempt，都不能记成「对方说的」。
-        if ((kind.startsWith('qq-official.') || key.startsWith('qq-official.')) && tags.includes('speak')) continue;
-        if (/\.(sent|attempt)$/.test(kind)) continue;
-        // 插件占位兜底：老版本没有 type/tags 时，靠正文认「准备发送 → 私聊 msg_seq=…」
-        if (/^准备发送\s*(?:→|->)/.test(String(e.text ?? '').trim())) continue;
+        if (isOutboundOrReceipt(e)) continue;
         // captureAll 打开时不再看白名单：群里的其他人、自己发的都记
         if (!cfg.captureAll && !re.test(key)) {
           // 记几个被挡掉的 key，出问题时一眼能看出是白名单还是正文的问题
@@ -1472,18 +1526,13 @@ export class MemoryCoreWorld implements World {
     if (now - this.lastUserProbe < 30_000) return this.lastUserAt;
     this.lastUserProbe = now;
     try {
-      let re: RegExp;
-      try {
-        re = new RegExp(this.cfg().captureSenders || '^(starpost\\.private\\.|qq\\.)');
-      } catch {
-        re = /^(starpost\.private\.|qq\.)/;
-      }
+      const re = this.senderRe(this.cfg());
       const events = this.host?.store?.range({ origin: 'external', limit: 60 }) ?? [];
-      let best = 0;
-      let bestText = '';
-      let bestCursor = -1;
+      let best = this.lastUserAt ?? 0;
+      let bestText = this.lastTurn?.text ?? '';
+      let bestCursor = this.lastTurn?.cursor ?? -1;
       for (const e of events) {
-        if (!re.test(e.senderKey ?? '')) continue;
+        if (isOutboundOrReceipt(e) || !re.test(e.senderKey ?? '')) continue;
         const t = Date.parse(e.ts);
         if (Number.isFinite(t) && t > best) {
           best = t;
@@ -1634,7 +1683,7 @@ export class MemoryCoreWorld implements World {
     return null;
   }
 
-  private readThoughts(limit = 40): { id: string; ts: string; text: string; importance: number }[] {
+  private readThoughts(limit = 40): { id: string; ts: string; text: string; importance: number; memoryKeep?: unknown }[] {
     const file = join(this.dataDir, '..', 'self-awareness', 'thoughts.jsonl');
     if (!existsSync(file)) return [];
     let lines: string[] = [];
@@ -1643,10 +1692,10 @@ export class MemoryCoreWorld implements World {
     } catch {
       return [];
     }
-    const out: { id: string; ts: string; text: string; importance: number }[] = [];
+    const out: ReturnType<MemoryCoreWorld['readThoughts']> = [];
     for (const line of lines) {
       try {
-        const t = JSON.parse(line) as { id?: string; ts?: string; text?: unknown; importance?: number };
+        const t = JSON.parse(line) as { id?: string; ts?: string; text?: unknown; importance?: number; memoryKeep?: unknown };
         // 同上：非字符串一律跳过，别让它变成一张「[object Object]」的卡片
         if (typeof t.text !== 'string' || !t.text.trim()) continue;
         out.push({
@@ -1654,12 +1703,71 @@ export class MemoryCoreWorld implements World {
           ts: String(t.ts ?? ''),
           text: t.text,
           importance: Number(t.importance) || 0,
+          memoryKeep: t.memoryKeep,
         });
       } catch {
         // 坏行跳过
       }
     }
     return out.reverse();
+  }
+
+  /**
+   * 她独处时判断重要的经历，直接标长期保留，不再等确认。
+   * `handledKeepSuggestions` 只防重复写入和重复日志：你手动取消保留后不会被再次自动加回。
+   */
+  private absorbKeepSuggestions(): void {
+    const handled = new Set(this.state.handledKeepSuggestions ?? []);
+    const fresh = this.scanKeepSuggestions().filter((item) => !item.applied && !handled.has(item.id));
+    if (!fresh.length) return;
+    for (const item of fresh) {
+      this.store.update(item.cardId, { keepLongTerm: true });
+      try {
+        this.host?.log?.info?.('[memory-core] 她自己决定长期保留', { cardId: item.cardId, reason: item.reason });
+      } catch {
+        // ignore
+      }
+    }
+    this.state.handledKeepSuggestions = [...handled, ...fresh.map((item) => item.id)].slice(-160);
+    this.save(true);
+  }
+
+  private scanKeepSuggestions(): KeepSuggestion[] {
+    if (!this.cfg().memoryEnabled) return [];
+    const out: KeepSuggestion[] = [];
+    const seen = new Set<string>();
+    for (const thought of this.readThoughts(80)) {
+      if (!/^[\w-]{1,60}$/.test(thought.id) || seen.has(thought.id)) continue;
+      const keep = thought.memoryKeep as { cardId?: unknown; textHash?: unknown; reason?: unknown } | null | undefined;
+      if (!keep || typeof keep.cardId !== 'string' || typeof keep.reason !== 'string') continue;
+      const reason = keep.reason.trim();
+      if (!reason || reason.length > 160) continue;
+      const card = this.store.find(keep.cardId);
+      if (!card || card.kind !== 'episode' || card.status === 'retired') continue;
+      if (keep.textHash !== createHash('sha256').update(card.text).digest('hex')) continue;
+      out.push({
+        id: thought.id,
+        ts: thought.ts,
+        reason,
+        cardId: card.id,
+        text: card.text,
+        cold: Boolean(card.coldAt),
+        applied: card.keepLongTerm === true,
+      });
+      seen.add(thought.id);
+    }
+    return out;
+  }
+
+  /** 页面只列她现在保留着的，当作她自己的记录。 */
+  private keepSuggestions(): KeepSuggestion[] {
+    const out: KeepSuggestion[] = [];
+    for (const item of this.scanKeepSuggestions()) {
+      if (!item.applied || out.some((seen) => seen.cardId === item.cardId)) continue;
+      out.push(item);
+      if (out.length >= 20) break;
+    }
+    return out;
   }
 
   /**
@@ -1691,6 +1799,17 @@ export class MemoryCoreWorld implements World {
       return;
     }
     if (!ids.size) return;
+    try {
+      const thoughts = readFileSync(join(this.dataDir, '..', 'self-awareness', 'thoughts.jsonl'), 'utf8');
+      for (const line of thoughts.split('\n')) {
+        if (!line.trim()) continue;
+        const thought = JSON.parse(line) as { id?: unknown } | null;
+        if (typeof thought?.id === 'string') ids.delete(thought.id);
+        if (!ids.size) return;
+      }
+    } catch {
+      return;
+    }
     const victims = this.store
       .all()
       .filter((c) => c.srcThoughtId && ids.has(c.srcThoughtId))

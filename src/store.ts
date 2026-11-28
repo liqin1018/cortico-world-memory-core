@@ -55,6 +55,12 @@ export interface Card {
    * 不是删除——默认不进召回和预激活，显式搜索仍然找得到，一键回暖。
    */
   coldAt?: string;
+  keepLongTerm?: boolean;
+  summaryOf?: string[];
+}
+
+export function lastMemoryTouch(card: Card): number {
+  return Math.max(Date.parse(card.createdAt) || 0, Date.parse(card.lastUsedAt ?? '') || 0, Date.parse(card.lastPrimedAt ?? '') || 0);
 }
 
 export interface RawEntry {
@@ -100,6 +106,7 @@ export interface CoreState {
   remindCountToday?: number;
   /** 已经收成卡片的想法 id（只留最近 100 个，够防重复了）。 */
   absorbedThoughtIds?: string[];
+  handledKeepSuggestions?: string[];
   rawWatermark?: number;
   /** 水位是按哪一版捕获逻辑推进的。旧版用了错的 range 语义，水位不可信，见 CAPTURE_WATERMARK_VERSION。 */
   watermarkVersion?: number;
@@ -278,22 +285,16 @@ export class CardStore {
     const span = Math.max(0, Number(days) || 0);
     if (!span) return [];
     const cutoff = now - span * 86_400_000;
-    const lastTouch = (c: Card) =>
-      Math.max(
-        Date.parse(c.createdAt) || 0,
-        Date.parse(c.lastUsedAt ?? '') || 0,
-        Date.parse(c.lastPrimedAt ?? '') || 0,
-      );
     return this.active()
       .filter((c) => {
-        if (c.coldAt) return false;
+        if (c.coldAt || c.keepLongTerm === true) return false;
         // 只沉流水账和临时信息；fact / self / 未完成的承诺是「人」，不能沉
         if (c.kind !== 'episode' && c.kind !== 'note') return false;
         if (c.weight > 0.45) return false;
         if ((c.uses || 0) + (c.primedCount || 0) > 1) return false;
-        return lastTouch(c) < cutoff;
+        return lastMemoryTouch(c) < cutoff;
       })
-      .sort((a, b) => lastTouch(a) - lastTouch(b)); // 最久没碰的排前面，配额先吃它们
+      .sort((a, b) => lastMemoryTouch(a) - lastMemoryTouch(b)); // 最久没碰的排前面，配额先吃它们
   }
 
   chill(ids: readonly string[]): number {
@@ -301,7 +302,7 @@ export class CardStore {
     let n = 0;
     for (const id of ids) {
       const card = this.find(id);
-      if (!card || card.status === 'retired' || card.coldAt) continue;
+      if (!card || card.status === 'retired' || card.coldAt || card.keepLongTerm === true) continue;
       card.coldAt = at;
       n += 1;
     }
@@ -367,6 +368,8 @@ export class CardStore {
     origin?: string;
     createdAt?: string;
     scope?: string;
+    keepLongTerm?: boolean;
+    summaryOf?: string[];
     /** 写这条时，对方最近说的那句原话（截断 80 字，已脱敏）。有它才追得回证据。 */
   src?: { cursor: number; ts: string; text?: string };
   }): { card: Card; merged: boolean } {
@@ -379,7 +382,12 @@ export class CardStore {
         (c) => c.kind === kind && c.status !== 'retired' && normalizeText(c.text) === key,
       );
       if (near) {
+        if (input.summaryOf) return { card: near, merged: true };
         near.weight = Math.max(near.weight, clamp01(Number(input.weight ?? near.weight)));
+        if (input.keepLongTerm === true) {
+          near.keepLongTerm = true;
+          delete near.coldAt;
+        }
         near.updatedAt = new Date().toISOString();
         if (input.dueAt && !near.dueAt) near.dueAt = input.dueAt;
         this.dirty = true;
@@ -404,6 +412,8 @@ export class CardStore {
       ...(input.dueAt ? { dueAt: input.dueAt } : {}),
       ...(kind === 'promise' ? { done: false } : {}),
       ...(input.src ? { src: input.src } : {}),
+      ...(input.keepLongTerm === true ? { keepLongTerm: true } : {}),
+      ...(input.summaryOf ? { summaryOf: [...input.summaryOf] } : {}),
     };
     this.cards.push(card);
     this.dirty = true;
@@ -415,6 +425,7 @@ export class CardStore {
     const card = this.find(id);
     if (!card) return undefined;
     Object.assign(card, patch, { updatedAt: new Date().toISOString() });
+    if (card.keepLongTerm === true) delete card.coldAt;
     this.dirty = true;
     this.save();
     return card;
@@ -453,7 +464,7 @@ export class CardStore {
    * 用新卡接替旧卡：旧卡退休、新卡记下它接替了谁。
    * 返回 [新卡, 旧卡]；旧的找不到就只返回新卡。
    */
-  supersede(oldId: string, next: Card): { card: Card; replaced: Card | null } {
+  supersede(oldId: string, next: Card, inheritKeepLongTerm = true): { card: Card; replaced: Card | null } {
     const old = this.find(oldId);
     if (!old || old.id === next.id) return { card: next, replaced: null };
     old.status = 'retired';
@@ -461,6 +472,11 @@ export class CardStore {
     old.retiredBy = next.id;
     old.updatedAt = old.retiredAt;
     next.supersedes = [...new Set([...(next.supersedes ?? []), old.id])];
+    if (old.summaryOf?.length) next.summaryOf = [...new Set([...(next.summaryOf ?? []), ...old.summaryOf])].filter((id) => id !== next.id);
+    if (inheritKeepLongTerm && old.keepLongTerm === true) {
+      next.keepLongTerm = true;
+      delete next.coldAt;
+    }
     this.dirty = true;
     this.save(true);
     return { card: next, replaced: old };
@@ -506,8 +522,13 @@ export class CardStore {
       if (!drop || drop.status === 'retired') continue;
       kept.tags = [...new Set([...kept.tags, ...drop.tags])].slice(0, 8);
       kept.weight = Math.max(kept.weight, drop.weight);
+      if (drop.keepLongTerm === true) {
+        kept.keepLongTerm = true;
+        delete kept.coldAt;
+      }
       if (drop.dueAt && (!kept.dueAt || Date.parse(drop.dueAt) < Date.parse(kept.dueAt))) kept.dueAt = drop.dueAt;
       kept.supersedes = [...new Set([...(kept.supersedes ?? []), ...(drop.supersedes ?? []), drop.id])];
+      if (drop.summaryOf?.length) kept.summaryOf = [...new Set([...(kept.summaryOf ?? []), ...drop.summaryOf])].filter((id) => id !== kept.id);
       kept.updatedAt = new Date().toISOString();
       drop.status = 'retired';
       drop.retiredAt = kept.updatedAt;
@@ -639,6 +660,7 @@ export class CardStore {
   }
 
   touch(ids: readonly string[]): void {
+    if (!ids.length) return;
     const now = new Date().toISOString();
     for (const id of ids) {
       const card = this.find(id);
@@ -766,7 +788,9 @@ export class CardStore {
             : undefined,
         primedCount: Number.isFinite(Number(c.primedCount)) ? Number(c.primedCount) : undefined,
         lastPrimedAt: typeof c.lastPrimedAt === 'string' ? c.lastPrimedAt : undefined,
-        coldAt: typeof c.coldAt === 'string' ? c.coldAt : undefined,
+        coldAt: c.keepLongTerm !== true && typeof c.coldAt === 'string' ? c.coldAt : undefined,
+        keepLongTerm: c.keepLongTerm === true ? true : undefined,
+        summaryOf: Array.isArray(c.summaryOf) ? [...new Set(c.summaryOf.filter((ref) => typeof ref === 'string' && /^[\w-]{1,60}$/.test(ref) && ref !== id))] : undefined,
       };
       this.cards.push(card);
       byId.add(id);
@@ -982,44 +1006,44 @@ export class RawLog {
 
   /** 删掉一条原文：热数据从内存表里摘掉重写；在归档里就改写那天对应的文件。 */
   remove(cursor: number): boolean {
-    const id = Number(cursor);
-    if (!Number.isFinite(id)) return false;
-    const at = this.entries.findIndex((e) => e.cursor === id);
-    if (at >= 0) {
-      this.entries.splice(at, 1);
-      this.rewrite();
-      return true;
+    return this.removeMany([cursor]) > 0;
+  }
+
+  removeMany(cursors: number[]): number {
+    const remaining = new Set(cursors.filter(Number.isSafeInteger));
+    const count = remaining.size;
+    if (!count) return 0;
+    const keptHot = this.entries.filter(entry => !remaining.delete(entry.cursor));
+    if (keptHot.length !== this.entries.length) {
+      if (!writeAtomic(this.file, keptHot.map(entry => JSON.stringify(entry)).join('\n') + '\n')) throw new Error('主人原文未能保存');
+      this.entries = keptHot;
     }
     for (const { file } of this.archiveFiles()) {
+      if (!remaining.size) break;
       try {
         const lines = readFileSync(file, 'utf8').split('\n');
-        let hit = -1;
-        for (let i = 0; i < lines.length; i += 1) {
-          if (!lines[i].trim()) continue;
+        const hits: number[] = [];
+        const kept = lines.filter(line => {
+          if (!line.trim()) return false;
           try {
-            if ((JSON.parse(lines[i]) as RawEntry).cursor === id) {
-              hit = i;
-              break;
-            }
-          } catch {
-            // 坏行跳过
-          }
-        }
-        if (hit < 0) continue;
-        lines.splice(hit, 1);
-        const kept = lines.filter((line) => line.trim());
+            const id = (JSON.parse(line) as RawEntry).cursor;
+            if (remaining.has(id)) { hits.push(id); return false; }
+          } catch { /* 保留未识别的行 */ }
+          return true;
+        });
+        if (!hits.length) continue;
         if (!kept.length) {
           // 那天只有这一条，删完就把空文件收掉，免得归档里留个 0 行的日期
           unlinkSync(file);
         } else {
-          writeAtomic(file, `${kept.join('\n')}\n`);
+          if (!writeAtomic(file, `${kept.join('\n')}\n`)) continue;
         }
-        return true;
+        for (const hit of hits) remaining.delete(hit);
       } catch {
         // 读不了就试下一个文件
       }
     }
-    return false;
+    return count - remaining.size;
   }
 
   /** 热数据里的旧格式已经由 load() 的 rewrite 抹掉了，这里只处理 archive/ 下的文件。 */
@@ -1064,6 +1088,24 @@ export class RawLog {
     return n;
   }
 
+  sourceContext(source: NonNullable<Card['src']>): RawEntry[] {
+    const day = dayKeyOf(source.ts);
+    if (!day || !Number.isSafeInteger(source.cursor)) return [];
+    const rows = new Map(this.entries.filter(row => dayKeyOf(row.ts) === day).map(row => [row.cursor, row]));
+    const file = join(this.archiveDir, `${day}.jsonl`);
+    if (existsSync(file)) for (const line of readFileSync(file, 'utf8').split('\n')) {
+      try {
+        const row = JSON.parse(line) as RawEntry;
+        if (typeof row?.text === 'string' && !rows.has(row.cursor)) rows.set(row.cursor, row);
+      } catch { continue; }
+    }
+    const anchor = rows.get(source.cursor);
+    if (!anchor || Date.parse(anchor.ts) !== Date.parse(source.ts) || anchor.sender === 'desktop-pet.self') return [];
+    const nearby = [...rows.values()].filter(row => row.sender === anchor.sender && Math.abs(Date.parse(row.ts) - Date.parse(anchor.ts)) <= 30 * 60_000).sort((left, right) => left.cursor - right.cursor);
+    const at = nearby.indexOf(anchor);
+    return nearby.slice(Math.max(0, at - 2), at + 3).map(row => ({ ...row, sender: maskSender(row.sender) }));
+  }
+
   /** 翻归档：默认最近 30 天，最多 8000 行。只给 mode=archive 用，不进常规召回。 */
   readArchive(days = 30, maxEntries = 8000): RawEntry[] {
     const span = Math.max(1, Math.min(365, Number(days) || 30));
@@ -1077,7 +1119,7 @@ export class RawLog {
           if (!line.trim()) continue;
           try {
             const e = JSON.parse(line) as RawEntry;
-            if (e && typeof e.text === 'string') {
+            if (e && typeof e.text === 'string' && e.sender !== 'desktop-pet.self') {
               e.sender = maskSender(e.sender);
               out.push(e);
             }
@@ -1106,7 +1148,7 @@ export class RawLog {
   }
 
   all(): readonly RawEntry[] {
-    return this.entries;
+    return this.entries.filter(entry => entry.sender !== 'desktop-pet.self');
   }
 
   reset(): void {
@@ -1124,7 +1166,7 @@ export class RawLog {
     // 回放时一次几千行，用 Set 判重，别拿 some() 平方级扫
     const have = new Set(this.entries.map((e) => e.cursor));
     const fresh = items
-      .filter((item) => !have.has(item.cursor))
+      .filter((item) => item.sender !== 'desktop-pet.self' && !have.has(item.cursor))
       // 落盘前统一脱敏：不管调用方传的是原始 key 还是已脱敏的，这里都兜一道
       .map((item) => ({ ...item, sender: maskSender(item.sender) }));
     if (!fresh.length) return 0;

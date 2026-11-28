@@ -63,6 +63,11 @@ const el = {
   menu: $('#menu'),
 };
 
+const narrowFilters = matchMedia('(max-width: 980px)');
+const narrowInspector = matchMedia('(max-width: 899px)');
+const atlasPage = document.body.classList.contains('atlas-app');
+if (atlasPage) S.inspCollapsed = narrowInspector.matches;
+
 /* ── 小工具 ─────────────────────────────────────────── */
 
 const pad = (n) => String(n).padStart(2, '0');
@@ -158,6 +163,8 @@ function highlight(text, q) {
 function toast(msg, isErr = false) {
   el.toast.textContent = msg;
   el.toast.classList.toggle('err', isErr);
+  el.toast.setAttribute('role', isErr ? 'alert' : 'status');
+  el.toast.setAttribute('aria-live', isErr ? 'assertive' : 'polite');
   el.toast.hidden = false;
   clearTimeout(toast._t);
   toast._t = setTimeout(() => {
@@ -169,6 +176,8 @@ function toast(msg, isErr = false) {
 function toastUndo(msg, onUndo, ms = 10000) {
   el.toast.innerHTML = `<span>${esc(msg)}</span><button type="button" class="toast-undo">撤销</button>`;
   el.toast.classList.remove('err');
+  el.toast.setAttribute('role', 'status');
+  el.toast.setAttribute('aria-live', 'polite');
   el.toast.hidden = false;
   clearTimeout(toast._t);
   el.toast.querySelector('.toast-undo')?.addEventListener('click', async () => {
@@ -288,10 +297,16 @@ $('#btn-theme').addEventListener('click', () => {
 /* ── 数据与筛选 ─────────────────────────────────────── */
 
 async function load({ quiet = false } = {}) {
+  const busy = () => S.editing || !el.modal.hidden || (immersiveAtlas() && el.inspector.contains(document.activeElement));
+  if (quiet && busy()) return;
   try {
     const snap = await api('/api/snapshot');
+    if (quiet && busy()) return;
     S.snap = snap;
     render();
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('mcore:snapshot', { detail: snap }));
+    }
   } catch (err) {
     toast(`读不到数据：${err.message}`, true);
   }
@@ -333,24 +348,56 @@ function selectedCard() {
 /* ── 右栏折叠 ───────────────────────────────────────── */
 
 function applyInspState() {
-  document.body.dataset.insp = S.inspCollapsed ? 'off' : 'on';
+  const off = inspectorCollapsed();
+  document.body.dataset.insp = off ? 'off' : 'on';
   const badge = $('#stub-count');
   if (badge) badge.textContent = String(filtered().length);
+  const details = $('#btn-details');
+  if (details) {
+    const story = immersiveAtlas();
+    const name = story ? (atlasFiltered() ? '筛选结果' : '观察记录') : '详情';
+    if (story) $('#story-inspector-name').textContent = name;
+    details.setAttribute('aria-expanded', String(!off));
+    details.title = off ? name : story ? '关闭浮层' : '关闭详情';
+    details.setAttribute('aria-label', off ? `打开${name}` : details.title);
+  }
 }
 
 function setInspCollapsed(off) {
-  S.inspCollapsed = Boolean(off);
-  localStorage.setItem('mcore-insp', S.inspCollapsed ? 'off' : 'on');
+  if (immersiveAtlas()) storyInspCollapsed = off;
+  else {
+    S.inspCollapsed = off;
+    localStorage.setItem('mcore-insp', off ? 'off' : 'on');
+  }
+  if (!off && narrowFilters.matches) setFiltersOpen(false);
   applyInspState();
 }
 
-function selectCard(id, { scroll = false } = {}) {
+function setFiltersOpen(open) {
+  const next = Boolean(open) && (atlasPage || narrowFilters.matches);
+  if (next && narrowInspector.matches) setInspCollapsed(true);
+  $('#atlas-filter')?.setAttribute('aria-expanded', String(next));
+  document.body.dataset.filters = next ? 'open' : 'closed';
+  const btn = $('#btn-filters');
+  if (btn) {
+    btn.setAttribute('aria-expanded', String(next));
+    btn.setAttribute('aria-label', next ? '关闭筛选' : '打开筛选');
+    btn.title = next ? '关闭筛选' : '筛选';
+  }
+}
+
+function selectCard(id, { scroll = false, trigger = document.activeElement } = {}) {
+  if (immersiveAtlas() && !el.inspector.contains(trigger)) storyReturnFocus = trigger;
+  if (atlasPage && !S.selected && id) atlasResultsScroll = el.inspBody.scrollTop;
   S.selected = id ?? null;
   S.editing = false;
-  setInspCollapsed(!id); // 选中就展开详情，取消就收回去
+  if (id && narrowFilters.matches) setFiltersOpen(false);
+  setInspCollapsed(!id && !atlasPage);
   renderStage();
   renderInspector();
   renderStatus();
+  if (atlasPage) el.inspBody.scrollTop = id ? 0 : atlasResultsScroll;
+  if (immersiveAtlas()) $('#story-inspector-close').focus({ preventScroll: true });
   if (scroll && id) {
     document.querySelector(`.tl-item[data-id="${id}"], tr[data-id="${id}"]`)?.scrollIntoView({ block: 'nearest' });
   }
@@ -359,6 +406,28 @@ function selectCard(id, { scroll = false } = {}) {
 function bindInspCollapse() {
   const btn = $('#btn-insp-collapse');
   if (btn) btn.addEventListener('click', () => setInspCollapsed(true));
+}
+
+function closeStoryInspector() {
+  S.selected = null;
+  S.editing = false;
+  setInspCollapsed(true);
+  orbitAtlas?.update(null, Boolean(S.query));
+  const target = storyReturnFocus;
+  (target?.getClientRects().length ? target : $('#btn-details')).focus({ preventScroll: true });
+  storyReturnFocus = null;
+}
+
+function toggleInspector() {
+  if (immersiveAtlas() && !inspectorCollapsed()) return closeStoryInspector();
+  setInspCollapsed(!inspectorCollapsed());
+  if (!inspectorCollapsed()) {
+    renderInspector();
+    if (immersiveAtlas()) {
+      storyReturnFocus = $('#btn-details');
+      $('#story-inspector-close').focus({ preventScroll: true });
+    }
+  }
 }
 
 /* ── 顶栏指标 ───────────────────────────────────────── */
@@ -519,42 +588,46 @@ function renderRail() {
 }
 
 el.rail.addEventListener('click', (event) => {
+  const done = () => {
+    render();
+    setFiltersOpen(false);
+  };
   const kindBtn = event.target.closest('[data-kind]');
   if (kindBtn) {
     const id = kindBtn.dataset.kind;
     if (S.kinds.has(id)) S.kinds.delete(id);
     else S.kinds.add(id);
-    render();
+    done();
     return;
   }
   const tagBtn = event.target.closest('[data-tag]');
   if (tagBtn) {
     const t = tagBtn.dataset.tag;
     S.tag = S.tag === t ? null : t;
-    render();
+    done();
     return;
   }
   if (event.target.id === 'tag-clear') {
     S.tag = null;
-    render();
+    done();
     return;
   }
   const rangeBtn = event.target.closest('[data-range]');
   if (rangeBtn) {
     S.range = rangeBtn.dataset.range;
-    render();
+    done();
     return;
   }
   const statusBtn = event.target.closest('[data-status]');
   if (statusBtn) {
     S.status = statusBtn.dataset.status;
-    render();
+    done();
     return;
   }
   const scopeBtn = event.target.closest('[data-scope]');
   if (scopeBtn) {
     S.scope = S.scope === scopeBtn.dataset.scope ? null : scopeBtn.dataset.scope;
-    render();
+    done();
   }
 });
 
@@ -992,894 +1065,55 @@ class Graph {
   }
 }
 
-/* ── 记忆星图（3D） ─────────────────────────────────── */
+let atlasResultsScroll = 0;
+let orbitAtlas, orbitLoading = false, orbitFailed = false, orbitSignature = '';
+let storyInspCollapsed = true, storyReturnFocus;
+const immersiveAtlas = () => atlasPage && S.view === 'galaxy';
+const inspectorCollapsed = () => immersiveAtlas() ? storyInspCollapsed : S.inspCollapsed;
+const libraryView = () => ['galaxy','table','graph','timeline'].includes(S.view);
 
-const GALAXY_KIND = { fact: '事实', self: '自己', episode: '经历', promise: '承诺', note: '临时' };
-const GALAXY_COLOR = { fact: '#72f4dc', self: '#a997ff', episode: '#ffd18a', promise: '#ff9fc9', note: '#b9d3e8' };
-/** 攒够 3 张就独立成团的标签，可以有自己的颜色。色相要和它的 kind 拉开，一眼能分。 */
-const GALAXY_TAG_COLOR = { 独处: '#c9a2ff' };
-const GALAXY_CAM = 1900;
-/** 旋臂薄雾的色号：必须覆盖 buildScene 里所有 arm.tone，否则那一层会被跳过。 */
-const HAZE_TONES = [
-  '255,236,198',
-  '255,238,205',
-  '34,230,255',
-  '255,64,128',
-  '255,120,170',
-  '150,120,255',
-];
-
-/** 固定种子：同一批卡片每次布出来的星系一样。 */
-function seeded(seed) {
-  let s = seed >>> 0 || 1;
-  return () => {
-    s = (s * 1664525 + 1013904223) >>> 0;
-    return s / 4294967296;
-  };
+function chooseAtlasKind(kind) {
+  const clear = !kind || (S.kinds.size === 1 && S.kinds.has(kind));
+  S.kinds.clear();
+  if (!clear) S.kinds.add(kind);
+  S.selected = null; S.editing = false;
+  render();
 }
 
-const clampNum = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-
-/** 圆角矩形：不用 ctx.roundRect，老一点的宿主内核没有这个 API。 */
-function roundRect(ctx, x, y, w, h, r) {
-  const rr = Math.min(r, h / 2, w / 2);
-  ctx.beginPath();
-  ctx.moveTo(x + rr, y);
-  ctx.arcTo(x + w, y, x + w, y + h, rr);
-  ctx.arcTo(x + w, y + h, x, y + h, rr);
-  ctx.arcTo(x, y + h, x, y, rr);
-  ctx.arcTo(x, y, x + w, y, rr);
-  ctx.closePath();
-}
-
-
-class Galaxy {
-  constructor(canvas) {
-    this.canvas = canvas;
-    this.ctx = canvas.getContext('2d');
-    this.cards = [];
-    this.nodes = [];
-    this.links = [];
-    this.regions = [];
-    this.dust = [];
-    this.armTrails = [];
-    this.clusters = [];
-    this.far = [];
-    this.glow = new Map();
-    this.hover = null;
-    this.selected = null;
-    this.signature = null;
-    this.onSelect = null;
-
-    this.yaw = 0.55;
-    this.pitch = 0.46;
-    this.zoom = 1;
-    this.panX = 0;
-    this.panY = 0;
-    const gx = new URLSearchParams(location.search).get('gx');
-    if (gx) {
-      const [a, b, c] = gx.split(',').map(Number);
-      if (Number.isFinite(a)) this.yaw = a;
-      if (Number.isFinite(b)) this.pitch = clampNum(b, -1.35, 1.35);
-      if (Number.isFinite(c)) this.zoom = clampNum(c, 0.45, 3.2);
-    }
-    this.vy = 0;
-    this.vp = 0;
-    this.dragging = false;
-    this.lastInteract = 0;
-    this.frame = 0;
-    this.running = false;
-    this.tickCount = 0;
-
-    this.w = 0;
-    this.h = 0;
-    this.dpr = 1;
-    this.buildSprites();
-    this.bind();
-    new ResizeObserver(() => this.resize()).observe(canvas.parentElement);
-    this.resize();
-  }
-
-  bind() {
-    const c = this.canvas;
-    let last = null;
-    let down = null;
-
-    c.addEventListener('pointerdown', (e) => {
-      this.dragging = true;
-      this.vy = 0;
-      this.vp = 0;
-      last = { x: e.clientX, y: e.clientY };
-      down = { x: e.clientX, y: e.clientY };
-      this.lastInteract = performance.now();
-      c.setPointerCapture(e.pointerId);
-      c.classList.add('grabbing');
-    });
-
-    c.addEventListener('pointermove', (e) => {
-      if (this.dragging && last) {
-        const dx = e.clientX - last.x;
-        const dy = e.clientY - last.y;
-        last = { x: e.clientX, y: e.clientY };
-        this.yaw += dx * 0.0062;
-        this.pitch = clampNum(this.pitch + dy * 0.0062, -1.35, 1.35);
-        this.vy = dx * 0.0062;
-        this.vp = dy * 0.0062;
-        this.lastInteract = performance.now();
-        return;
-      }
-      const hit = this.pick(e.clientX, e.clientY);
-      const id = hit ? hit.card.id : null;
-      if (id === this.hover) return;
-      this.hover = id;
-      c.style.cursor = hit ? 'pointer' : 'grab';
-    });
-
-    const end = () => {
-      this.dragging = false;
-      last = null;
-      this.lastInteract = performance.now();
-      c.classList.remove('grabbing');
-    };
-    c.addEventListener('pointerup', end);
-    c.addEventListener('pointercancel', end);
-    c.addEventListener('pointerleave', () => {
-      this.hover = null;
-    });
-
-    c.addEventListener(
-      'wheel',
-      (e) => {
-        e.preventDefault();
-        const box = c.getBoundingClientRect();
-        const dx = e.clientX - box.left - this.CX;
-        const dy = e.clientY - box.top - this.CY;
-        const old = this.zoom;
-        const next = clampNum(old * Math.exp(-e.deltaY * 0.0013), 0.45, 3.2);
-        if (next === old) return;
-        // 让光标指着的那颗星别跑：按比例反推平移量
-        const ratio = next / old;
-        this.panX = clampNum(dx - (dx - this.panX) * ratio, -this.w * 0.5, this.w * 0.5);
-        this.panY = clampNum(dy - (dy - this.panY) * ratio, -this.h * 0.5, this.h * 0.5);
-        this.zoom = next;
-        this.lastInteract = performance.now();
-      },
-      { passive: false },
-    );
-
-    c.addEventListener('dblclick', () => {
-      this.yaw = 0.55;
-      this.pitch = 0.46;
-      this.zoom = 1;
-      this.panX = 0;
-      this.panY = 0;
-      this.vy = 0;
-      this.vp = 0;
-      this.lastInteract = performance.now();
-    });
-
-    c.addEventListener('click', (e) => {
-      if (!down) return;
-      const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
-      down = null;
-      if (moved > 5) return;
-      const hit = this.pick(e.clientX, e.clientY);
-      if (this.onSelect) this.onSelect(hit ? hit.card.id : null);
-    });
-  }
-
-  resize() {
-    const box = this.canvas.parentElement.getBoundingClientRect();
-    const w = Math.max(360, Math.round(box.width));
-    const h = Math.max(320, Math.round(box.height));
-    this.dpr = Math.min(2, window.devicePixelRatio || 1);
-    this.w = w;
-    this.h = h;
-    this.canvas.width = Math.round(w * this.dpr);
-    this.canvas.height = Math.round(h * this.dpr);
-    this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    // 空数据也要重排：不然空态会拿构造时那个 360×320 的小尺寸画
-    this.buildScene();
-  }
-
-  start() {
-    if (this.running) return;
-    this.running = true;
-    const loop = () => {
-      if (!this.running) return;
-      this.step();
-      this.frame = requestAnimationFrame(loop);
-    };
-    this.frame = requestAnimationFrame(loop);
-  }
-
-  stop() {
-    this.running = false;
-    if (this.frame) cancelAnimationFrame(this.frame);
-    this.frame = 0;
-  }
-
-  setData(cards) {
-    this.cards = cards.slice();
-    this.buildScene();
-  }
-
-  /**
-   * 柔光贴图：节点 5 种类型各一张，旋臂薄雾再各一张。
-   * 薄雾的色号必须和 buildScene 里 arms 的 tone 一一对上——对不上就取不到贴图，
-   * 整层薄雾会被静默跳过（看起来就像旋臂只剩下一圈圈散点）。
-   */
-  buildSprites() {
-    this.glow.clear();
-    this.hazeSprites = new Map();
-    for (const tone of HAZE_TONES) {
-      const size = 128;
-      const cv = document.createElement('canvas');
-      cv.width = size;
-      cv.height = size;
-      const g = cv.getContext('2d');
-      const grad = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
-      grad.addColorStop(0, `rgba(${tone},1)`);
-      grad.addColorStop(0.35, `rgba(${tone},0.45)`);
-      grad.addColorStop(1, `rgba(${tone},0)`);
-      g.fillStyle = grad;
-      g.fillRect(0, 0, size, size);
-      this.hazeSprites.set(tone, cv);
-    }
-    for (const [kind, color] of Object.entries(GALAXY_COLOR)) {
-      const size = 128;
-      const cv = document.createElement('canvas');
-      cv.width = size;
-      cv.height = size;
-      const g = cv.getContext('2d');
-      const grad = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
-      grad.addColorStop(0, color);
-      grad.addColorStop(0.1, color);
-      grad.addColorStop(0.45, `${color}55`);
-      grad.addColorStop(1, 'rgba(0,0,0,0)');
-      g.fillStyle = grad;
-      g.fillRect(0, 0, size, size);
-      this.glow.set(kind, cv);
-    }
-  }
-
-  /** 场景：星系尘埃、远景星、记忆星、星座连线，全部在世界坐标里。 */
-  buildScene() {
-    const W = this.w;
-    const H = this.h;
-    this.CX = W * 0.5;
-    this.CY = H * 0.52;
-    this.RCORE = Math.min(W, H) * 0.125;
-    this.RMAX = Math.min(W, H) * 0.46;
-    const RMAX = this.RMAX;
-    const RCORE = this.RCORE;
-    const rnd = seeded(20261105);
-    const gauss = () => (rnd() + rnd() + rnd() - 1.5) / 1.5;
-    const GOLD = Math.PI * (3 - Math.sqrt(5));
-
-    // 分区
-    const tagCount = new Map();
-    for (const c of this.cards) for (const t of c.tags ?? []) tagCount.set(t, (tagCount.get(t) ?? 0) + 1);
-    const groups = new Map();
-    for (const c of this.cards) {
-      const strong = (c.tags ?? []).find((t) => (tagCount.get(t) ?? 0) >= 3);
-      const key = strong || GALAXY_KIND[c.kind] || '其他';
-      if (!groups.has(key)) groups.set(key, { name: key, cards: [] });
-      groups.get(key).cards.push(c);
-    }
-    const regions = [...groups.values()].sort((a, b) => b.cards.length - a.cards.length);
-    const RIN = RCORE * 2;
-
-    regions.forEach((g, i) => {
-      const f = (i + 0.5) / regions.length;
-      const rc = RIN + (RMAX - RIN) * Math.pow(f, 0.92);
-      const tc = -Math.PI * 0.5 + f * Math.PI * 2 * 1.55 + 0.55 * Math.log(rc / RCORE);
-      g.x = Math.cos(tc) * rc;
-      g.y = Math.sin(tc) * rc;
-      g.br = 24 + Math.sqrt(g.cards.length) * 6.8;
-    });
-
-    // 团间排斥（在盘面上）
-    for (let iter = 0; iter < 80; iter += 1) {
-      for (let i = 0; i < regions.length; i += 1) {
-        for (let j = i + 1; j < regions.length; j += 1) {
-          const a = regions[i];
-          const b = regions[j];
-          let dx = b.x - a.x;
-          let dy = b.y - a.y;
-          const d = Math.hypot(dx, dy) || 1;
-          const need = (a.br + b.br) * 1.16;
-          if (d < need) {
-            const push = (need - d) / 2;
-            dx /= d;
-            dy /= d;
-            a.x -= dx * push;
-            a.y -= dy * push;
-            b.x += dx * push;
-            b.y += dy * push;
-          }
-        }
-      }
-      for (const g of regions) {
-        const d = Math.hypot(g.x, g.y) || 1;
-        const lim = RMAX * 0.9;
-        if (d > lim) {
-          g.x = (g.x / d) * lim;
-          g.y = (g.y / d) * lim;
-        }
-      }
-    }
-
-    // 记忆星
-    const now = Date.now();
-    this.nodes = [];
-    for (const g of regions) {
-      g.nodes = [];
-      g.cards.forEach((card, k) => {
-        const u = (k + 0.55) / g.cards.length;
-        const rr = g.br * Math.sqrt(u) * (0.9 + rnd() * 0.2);
-        const aa = k * GOLD + g.name.length * 1.3 + (rnd() - 0.5) * 0.45;
-        const weight = Number(card.weight) || 0.5;
-        const uses = (card.uses ?? 0) + (card.primedCount ?? 0);
-        const last = Date.parse(card.lastUsedAt ?? card.createdAt ?? '') || now;
-        const quiet = Math.max(0, (now - last) / 86_400_000);
-        const sizeBoost = 0.72 + 0.4 * Math.min(1, g.cards.length / 14);
-        const bright = (0.4 + 0.6 * Math.exp(-quiet / 45)) * (card.coldAt ? 0.42 : 1) * sizeBoost;
-        const node = {
-          card,
-          x: g.x + Math.cos(aa) * rr,
-          y: g.y + Math.sin(aa) * rr,
-          z: gauss() * RMAX * 0.05,
-          r: 1.6 + weight * 3.6 + Math.min(2.4, Math.sqrt(uses) * 0.7),
-          bright,
-          region: g,
-        };
-        g.nodes.push(node);
-        this.nodes.push(node);
-      });
-      g.hub = g.nodes.reduce((b, n) => (Number(n.card.weight) > Number(b.card.weight) ? n : b), g.nodes[0]);
-      g.color = GALAXY_TAG_COLOR[g.name] ?? GALAXY_COLOR[g.hub.card.kind] ?? '#c3ccd8';
-      g.rz = gauss() * RMAX * 0.04;
-    }
-
-    // 星座连线：每个团连最近的两颗
-    this.links = [];
-    for (const g of regions) {
-      for (let i = 0; i < g.nodes.length; i += 1) {
-        const a = g.nodes[i];
-        g.nodes
-          .map((b, j) => ({ b, j, d: Math.hypot(b.x - a.x, b.y - a.y) }))
-          .filter((o) => o.j !== i)
-          .sort((x, y) => x.d - y.d)
-          .slice(0, 2)
-          .forEach(({ b, d }) => {
-            if (d <= g.br * 2.5) this.links.push([a, b, g.color]);
-          });
-      }
-    }
-
-    // 超空间航道：不同星系之间、但共享标签的记忆连一条淡线
-    this.lanes = [];
-    const byTag = new Map();
-    for (const c of this.cards) for (const t of c.tags ?? []) {
-      if (!byTag.has(t)) byTag.set(t, []);
-      byTag.get(t).push(c);
-    }
-    const byId = new Map(this.nodes.map((n) => [n.card.id, n]));
-    for (const list of byTag.values()) {
-      if (list.length < 2 || list.length > 6) continue;
-      const head = byId.get(list[0].id);
-      if (!head) continue;
-      for (let i = 1; i < list.length; i += 1) {
-        const other = byId.get(list[i].id);
-        if (other && other.region !== head.region) this.lanes.push([head, other]);
-      }
-    }
-
-    // 星系尘埃：散点按密度自然堆出旋臂，不画「虚线螺旋」
-    this.dust = [];
-    const arms = [
-      { base: -0.18, tone: '255,64,128', n: 1850, twist: Math.PI * 2.42 },
-      { base: Math.PI * 0.5 - 0.18, tone: '34,230,255', n: 1850, twist: Math.PI * 2.42 },
-      { base: Math.PI - 0.18, tone: '255,120,170', n: 1850, twist: Math.PI * 2.42 },
-      { base: Math.PI * 1.5 - 0.18, tone: '150,120,255', n: 1850, twist: Math.PI * 2.42 },
-    ];
-    for (const arm of arms) {
-      for (let i = 0; i < arm.n; i += 1) {
-        const s = Math.pow(rnd(), 0.75);
-        const r = RCORE * 0.55 + s * RMAX * 1.1;
-        const t = arm.base + arm.twist * s + gauss() * (0.03 + 0.085 * s);
-        const rr = r + gauss() * (9 + 38 * s);
-        // 沿弧长做亮度起伏，看起来有「结」和「空洞」
-        const knot = 0.5 + 0.5 * Math.sin(s * 19 + arm.base * 3);
-        const faint = arm.n === 800 ? 0.55 : 1;
-        this.dust.push({
-          x: Math.cos(t) * rr,
-          y: Math.sin(t) * rr,
-          z: gauss() * RMAX * 0.05,
-          size: 0.5 + Math.pow(rnd(), 2) * 1.7,
-          alpha: (0.12 + rnd() * 0.24) * knot * (1 - s * 0.3) * faint,
-          color: s < 0.2 ? '255,238,205' : arm.tone,
-        });
-      }
-    }
-
-    // 清晰但很淡的旋臂骨架：让星尘形成真正的银河结构，而不是一团竖直光柱。
-    this.armTrails = arms.map((arm) => {
-      const points = [];
-      for (let i = 0; i <= 96; i += 1) {
-        const s = i / 96;
-        const r = RCORE * 0.62 + s * RMAX * 1.1;
-        const t = arm.base + arm.twist * s;
-        points.push({ x: Math.cos(t) * r, y: Math.sin(t) * r, z: gauss() * RMAX * 0.018 });
-      }
-      return { points, tone: arm.tone };
-    });
-
-    // 亮星团：沿旋臂布置少量高亮节点，形成照片般的“恒星育婴室”。
-    this.clusters = [];
-    for (const arm of arms) {
-      for (let i = 0; i < 42; i += 1) {
-        const s = 0.08 + rnd() * 0.9;
-        const r = RCORE * 0.7 + s * RMAX * 1.08 + gauss() * (4 + s * 12);
-        const t = arm.base + arm.twist * s + gauss() * 0.035;
-        this.clusters.push({ x: Math.cos(t) * r, y: Math.sin(t) * r, z: gauss() * RMAX * 0.035, tone: arm.tone, size: 0.7 + rnd() * 1.6, alpha: 0.35 + rnd() * 0.5, phase: rnd() * Math.PI * 2 });
-      }
-    }
-
-    // 旋臂薄雾：沿臂铺很淡的柔光，把散点连成气态盘面。
-    // 少了这一层，旋臂就只剩一串点，看起来像同心圆而不是银河。
-    this.haze = [];
-    for (const arm of arms) {
-      const steps = 44;
-      for (let i = 0; i < steps; i += 1) {
-        const s0 = (i + 0.5) / steps;
-        const r = RCORE * 0.5 + s0 * RMAX * 1.12;
-        const t = arm.base + arm.twist * s0;
-        this.haze.push({
-          x: Math.cos(t) * r + gauss() * 4,
-          y: Math.sin(t) * r + gauss() * 4,
-          z: gauss() * RMAX * 0.02,
-          radius: RMAX * (0.055 + 0.08 * s0),
-          color: s0 < 0.3 ? '255,236,198' : arm.tone,
-          alpha: (0.05 + 0.025 * Math.sin(s0 * 11)) * (1 - s0 * 0.22),
-        });
-      }
-    }
-
-    // 远景星
-    this.far = [];
-    for (let i = 0; i < 420; i += 1) {
-      const a = rnd() * Math.PI * 2;
-      const rr = RMAX * (1.15 + rnd() * 1.1);
-      this.far.push({
-        x: Math.cos(a) * rr,
-        y: Math.sin(a) * rr,
-        z: (rnd() - 0.5) * RMAX * 1.4,
-        size: 0.4 + rnd() * 1.1,
-        alpha: 0.2 + rnd() * 0.5,
-      });
-    }
-
-    this.regions = regions;
-    this.kindCounts = {};
-    for (const c of this.cards) this.kindCounts[c.kind] = (this.kindCounts[c.kind] ?? 0) + 1;
-    this.projected = new Map();
-    this.step(true);
-  }
-
-  /** 世界坐标 → 屏幕。先绕 Y 转，再绕 X 抬，最后做一点透视。 */
-  project(x, y, z) {
-    const cy = Math.cos(this.yaw);
-    const sy = Math.sin(this.yaw);
-    const X = x * cy + z * sy;
-    const Z1 = -x * sy + z * cy;
-    const cp = Math.cos(this.pitch);
-    const sp = Math.sin(this.pitch);
-    const Y = y * cp - Z1 * sp;
-    const Z = y * sp + Z1 * cp;
-    const depth = Z + GALAXY_CAM;
-    if (depth < 120) return null;
-    const k = (GALAXY_CAM / depth) * this.zoom;
-    return { x: this.CX + this.panX + X * k, y: this.CY + this.panY + Y * k, k, depth };
-  }
-
-  step(once = false) {
-    const now = performance.now();
-    if (!this.dragging) {
-      // 惯性
-      if (Math.abs(this.vy) > 0.00002 || Math.abs(this.vp) > 0.00002) {
-        this.yaw += this.vy;
-        this.pitch = clampNum(this.pitch + this.vp, -1.35, 1.35);
-        this.vy *= 0.94;
-        this.vp *= 0.94;
-      } else if (now - this.lastInteract > 2600) {
-        // 静置时慢慢自转，像在轨观测
-        this.yaw += 0.0016;
-      }
-    }
-    this.draw();
-    this.tickCount += 1;
-    if (this.tickCount % 6 === 0) this.updateTelemetry();
-    if (!once) return;
-  }
-
-  draw() {
-    const ctx = this.ctx;
-    const W = this.w;
-    const H = this.h;
-    if (!ctx) return;
-    ctx.clearRect(0, 0, W, H);
-
-    // 深空底：中心银白、外围靛蓝，先铺一个很克制的宇宙底色。
-    const bg = ctx.createRadialGradient(this.CX, this.CY, 0, this.CX, this.CY, Math.max(W, H) * 0.78);
-    bg.addColorStop(0, '#15182a');
-    bg.addColorStop(0.18, '#0b1221');
-    bg.addColorStop(0.62, '#050914');
-    bg.addColorStop(1, '#010207');
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, W, H);
-
-    // 倾斜的银河盘：细微的椭圆雾带，帮助眼睛感受到盘面方向。
-    ctx.save();
-    ctx.translate(this.CX + this.panX, this.CY + this.panY);
-    ctx.rotate(-0.16);
-    ctx.globalCompositeOperation = 'lighter';
-    const disk = ctx.createRadialGradient(0, 0, this.RCORE * 0.2, 0, 0, this.RMAX * 1.4);
-    disk.addColorStop(0, 'rgba(255,246,220,.18)');
-    disk.addColorStop(.22, 'rgba(140,190,255,.065)');
-    disk.addColorStop(.62, 'rgba(90,110,220,.026)');
-    disk.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = disk;
-    ctx.scale(1, .25);
-    ctx.beginPath();
-    ctx.arc(0, 0, this.RMAX * 1.35, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-    ctx.globalCompositeOperation = 'source-over';
-
-    // 没有记忆时也要有星空底：尘埃和远景星照画，只是没有星点和标签
-
-    // 每个区一团淡淡的星云
-    ctx.globalCompositeOperation = 'lighter';
-    for (const g of this.regions) {
-      const p = this.project(g.x, g.y, g.rz ?? 0);
-      if (!p) continue;
-      const radius = g.br * 1.9 * p.k;
-      const grd = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, radius);
-      const hex = g.color;
-      grd.addColorStop(0, `${hex}16`);
-      grd.addColorStop(0.5, `${hex}08`);
-      grd.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = grd;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.globalCompositeOperation = 'source-over';
-
-    // 旋臂骨架线：比单纯星点更能读出银河的盘面和旋转方向。
-    ctx.save();
-    ctx.globalCompositeOperation = 'lighter';
-    ctx.lineCap = 'round';
-    for (const arm of this.armTrails ?? []) {
-      let started = false;
-      for (const q of arm.points) {
-        const p = this.project(q.x, q.y, q.z);
-        if (!p) { started = false; continue; }
-        if (!started) { ctx.beginPath(); ctx.moveTo(p.x, p.y); started = true; }
-        else ctx.lineTo(p.x, p.y);
-      }
-      ctx.strokeStyle = `rgba(${arm.tone},.13)`;
-      ctx.lineWidth = Math.max(1, this.zoom * 1.3);
-      ctx.stroke();
-    }
-    ctx.restore();
-
-    // 星系核心
-    const core = this.project(0, 0, 0);
-    if (core) {
-      ctx.globalCompositeOperation = 'lighter';
-      for (const [mul, alpha] of [
-        [3.2, 0.1],
-        [1.8, 0.22],
-        [0.9, 0.5],
-      ]) {
-        const rr = this.RCORE * mul * core.k;
-        const grd = ctx.createRadialGradient(core.x, core.y, 0, core.x, core.y, rr);
-        grd.addColorStop(0, `rgba(255,246,220,${alpha})`);
-        grd.addColorStop(0.45, `rgba(255,232,190,${alpha * 0.45})`);
-        grd.addColorStop(1, 'rgba(255,220,170,0)');
-        ctx.fillStyle = grd;
-        ctx.beginPath();
-        ctx.arc(core.x, core.y, rr, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.globalAlpha = 0.9;
-      ctx.fillStyle = '#fffaf0';
-      ctx.beginPath();
-      ctx.arc(core.x, core.y, Math.max(2.5, this.RCORE * 0.12 * core.k), 0, Math.PI * 2);
-      ctx.fill();
-      ctx.globalAlpha = 1;
-      ctx.globalCompositeOperation = 'source-over';
-    }
-
-    // 旋臂薄雾：柔光贴图叠出来的连续感，不是一个个硬圆
-    if (this.haze?.length) {
-      ctx.globalCompositeOperation = 'lighter';
-      for (const h of this.haze) {
-        const p = this.project(h.x, h.y, h.z);
-        if (!p) continue;
-        const sprite = this.hazeSprites?.get(h.color);
-        if (!sprite) continue;
-        const r = h.radius * p.k * 2.2;
-        ctx.globalAlpha = h.alpha * 2.4;
-        ctx.drawImage(sprite, p.x - r, p.y - r, r * 2, r * 2);
-      }
-      ctx.globalAlpha = 1;
-      ctx.globalCompositeOperation = 'source-over';
-    }
-
-    // 沿旋臂的亮星团，亮度随时间轻微呼吸。
-    ctx.save();
-    ctx.globalCompositeOperation = 'lighter';
-    const pulseTime = performance.now() * 0.001;
-    for (const c of this.clusters ?? []) {
-      const p = this.project(c.x, c.y, c.z);
-      if (!p) continue;
-      const pulse = 0.82 + Math.sin(pulseTime * 0.7 + c.phase) * 0.18;
-      const r = Math.max(.8, c.size * p.k * 1.8);
-      ctx.globalAlpha = c.alpha * pulse;
-      ctx.fillStyle = `rgb(${c.tone})`;
-      ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, Math.PI * 2); ctx.fill();
-      if (r > 1.5) {
-        ctx.globalAlpha = c.alpha * pulse * .2;
-        ctx.strokeStyle = `rgb(${c.tone})`;
-        ctx.beginPath(); ctx.moveTo(p.x - r * 4, p.y); ctx.lineTo(p.x + r * 4, p.y); ctx.moveTo(p.x, p.y - r * 4); ctx.lineTo(p.x, p.y + r * 4); ctx.stroke();
-      }
-    }
-    ctx.restore();
-
-    // 收集并按深度排序（远的先画）
-    const items = [];
-    for (const d of this.dust) items.push({ z: d.z, kind: 'dust', d });
-    for (const s of this.far) items.push({ z: s.z, kind: 'far', d: s });
-    for (const n of this.nodes) items.push({ z: n.z, kind: 'node', d: n });
-    items.sort((a, b) => b.z - a.z);
-
-    ctx.globalCompositeOperation = 'lighter';
-    let linkDrawn = false;
-    for (const it of items) {
-      const d = it.d;
-      if (it.kind === 'dust') {
-        const p = this.project(d.x, d.y, d.z);
-        if (!p) continue;
-        ctx.globalAlpha = d.alpha * Math.min(1.4, p.k);
-        ctx.fillStyle = `rgba(${d.color},1)`;
-        const sz = Math.max(0.5, d.size * p.k);
-        ctx.fillRect(p.x - sz / 2, p.y - sz / 2, sz, sz);
-        continue;
-      }
-      if (it.kind === 'far') {
-        const p = this.project(d.x, d.y, d.z);
-        if (!p) continue;
-        ctx.globalAlpha = d.alpha * 0.7;
-        ctx.fillStyle = '#d6e6ff';
-        const sz = Math.max(0.4, d.size * p.k * 0.9);
-        ctx.fillRect(p.x, p.y, sz, sz);
-        continue;
-      }
-      // 连线先于节点画（同一层里节点压线）
-      if (!linkDrawn) {
-        linkDrawn = true;
-        this.drawLinks();
-      }
-      const n = d;
-      const p = this.project(n.x, n.y, n.z);
-      if (!p) continue;
-      this.projected.set(n.card.id, { x: p.x, y: p.y, k: p.k });
-      const tone = GALAXY_COLOR[n.card.kind] ?? '#c3ccd8';
-      const core = Math.max(0.7, (0.8 + n.r * 0.32) * p.k);
-      // 光晕压到 3 倍核径以内、透明度很低：放大不会糊成一团
-      const halo = core * 3;
-      ctx.globalAlpha = 0.24 * n.bright;
-      const sprite = this.glow.get(n.card.kind) ?? this.glow.get('note');
-      ctx.drawImage(sprite, p.x - halo, p.y - halo, halo * 2, halo * 2);
-      // 锐利的星核
-      ctx.globalAlpha = Math.min(1, 0.72 + n.bright * 0.4);
-      ctx.fillStyle = '#fff';
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, core * 0.5, 0, Math.PI * 2);
-      ctx.fill();
-      // 十字星芒，只给够亮的
-      if (core > 1.5) {
-        const arm = core * (3.6 + n.bright * 3);
-        ctx.globalAlpha = 0.2 * n.bright;
-        ctx.strokeStyle = tone;
-        ctx.lineWidth = 0.6;
-        ctx.beginPath();
-        ctx.moveTo(p.x - arm, p.y);
-        ctx.lineTo(p.x + arm, p.y);
-        ctx.moveTo(p.x, p.y - arm);
-        ctx.lineTo(p.x, p.y + arm);
-        ctx.stroke();
-      }
-    }
-    ctx.globalAlpha = 1;
-    ctx.globalCompositeOperation = 'source-over';
-
-    // 选中 / 悬停
-    const mark = (n, alpha) => {
-      const p = this.projected.get(n.card.id);
-      if (!p) return;
-      ctx.strokeStyle = '#fff';
-      ctx.globalAlpha = alpha;
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, Math.max(6, n.r * p.k) + 7, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-    };
-    const sel = this.nodes.find((n) => n.card.id === this.selected);
-    if (sel) mark(sel, 0.7);
-    const hov = this.nodes.find((n) => n.card.id === this.hover);
-    if (hov && hov !== sel) mark(hov, 0.45);
-
-    this.drawLabels();
-    if (hov) this.drawTip(hov);
-  }
-
-  drawLinks() {
-    const ctx = this.ctx;
-    ctx.lineWidth = 0.6;
-    for (const [a, b, color] of this.links) {
-      const pa = this.project(a.x, a.y, a.z);
-      const pb = this.project(b.x, b.y, b.z);
-      if (!pa || !pb) continue;
-      ctx.strokeStyle = color;
-      ctx.globalAlpha = 0.18 * Math.min(1, (pa.k + pb.k) / 2);
-      ctx.beginPath();
-      ctx.moveTo(pa.x, pa.y);
-      ctx.lineTo(pb.x, pb.y);
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
-  }
-
-  /** 标签贴着自己那团的外缘；两个撞上了就往下错开，别叠字。 */
-  drawLabels() {
-    const ctx = this.ctx;
-    const placed = [];
-    ctx.textBaseline = 'middle';
-    ctx.font = '600 12px -apple-system, "PingFang SC", sans-serif';
-    const detail = this.zoom >= 0.9;
-    for (const g of this.regions) {
-      if (!detail && g.cards.length < 2) continue;
-      const p = this.project(g.x, g.y, g.rz ?? 0);
-      if (!p) continue;
-      const pts = g.nodes.map((n) => this.projected.get(n.card.id)).filter(Boolean);
-      if (!pts.length) continue;
-
-      const far = Math.max(...pts.map((q) => Math.hypot(q.x - p.x, q.y - p.y)));
-      let dir = Math.atan2(p.y - this.CY, p.x - this.CX);
-      // 团就在正中间时方向没有意义，直接往右上放
-      if (far < 4 || Math.hypot(p.x - this.CX, p.y - this.CY) < 30) dir = -Math.PI / 3;
-      const text = `${g.name} · ${g.cards.length}`;
-      const w = ctx.measureText(text).width;
-
-      let lx = p.x + Math.cos(dir) * (far + 20);
-      let ly = p.y + Math.sin(dir) * (far + 18);
-      lx = clampNum(lx, 20 + w / 2, this.w - 20 - w / 2);
-      ly = clampNum(ly, 74, this.h - 46);
-
-      const box = { x: lx - w / 2 - 5, y: ly - 10, w: w + 10, h: 20 };
-      for (let pass = 0; pass < 16; pass += 1) {
-        const hit = placed.find(
-          (b) => box.x < b.x + b.w && box.x + box.w > b.x && box.y < b.y + b.h && box.y + box.h > b.y,
-        );
-        if (!hit) break;
-        box.y += 18;
-        if (box.y > this.h - 40) box.y = 66;
-      }
-      placed.push(box);
-      ly = box.y + 10;
-
-      ctx.fillStyle = 'rgba(4,7,14,0.72)'
-      roundRect(ctx, box.x, box.y, box.w, box.h, 6);
-      ctx.fill();
-      ctx.textAlign = 'center';
-      ctx.globalAlpha = 0.96;
-      ctx.fillStyle = g.color;
-      ctx.shadowColor = g.color;
-      ctx.shadowBlur = 12;
-      ctx.fillText(text, lx, ly);
-      ctx.shadowBlur = 0;
-      ctx.globalAlpha = 1;
-    }
-  }
-
-  drawTip(hov) {
-    const ctx = this.ctx;
-    const p = this.projected.get(hov.card.id);
-    if (!p) return;
-    const text = hov.card.text.length > 30 ? `${hov.card.text.slice(0, 30)}…` : hov.card.text;
-    ctx.font = '12px -apple-system, "PingFang SC", sans-serif';
-    const w = ctx.measureText(text).width;
-    const bx = clampNum(p.x - w / 2 - 10, 12, this.w - w - 34);
-    const by = clampNum(p.y - 46, 12, this.h - 44);
-    roundRect(ctx, bx, by, w + 20, 26, 8);
-    ctx.fillStyle = 'rgba(6,10,20,0.9)';
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(140,255,240,0.35)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.fillStyle = 'rgba(232,246,255,0.96)';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(text, bx + 10, by + 13);
-  }
-
-  updateTelemetry() {
-    const box = $('#galaxy-telemetry');
-    if (!box) return;
-    const deg = ((this.yaw * 180) / Math.PI) % 360;
-    box.textContent = `ROT ${((deg < 0 ? deg + 360 : deg) | 0).toString().padStart(3, '0')}° · PITCH ${((this.pitch * 180) / Math.PI).toFixed(0)}° · ZOOM ${this.zoom.toFixed(2)}×`;
-  }
-
-  pick(cx, cy) {
-    const box = this.canvas.getBoundingClientRect();
-    const x = cx - box.left;
-    const y = cy - box.top;
-    let best = null;
-    let bestD = Infinity;
-    for (const n of this.nodes) {
-      const p = this.projected.get(n.card.id);
-      if (!p) continue;
-      const d = Math.hypot(p.x - x, p.y - y);
-      if (d < Math.max(11, n.r * p.k + 6) && d < bestD) {
-        best = n;
-        bestD = d;
-      }
-    }
-    return best;
-  }
-}
-
-let galaxy = null;
-
-function renderGalaxy() {
-  const canvas = $('#galaxy');
-  if (!canvas) return;
-  if (!galaxy) galaxy = new Galaxy(canvas);
-  galaxy.onSelect = (id) => selectCard(id);
-  galaxy.selected = S.selected;
+function renderAtlas() {
   const list = filtered();
-  $('#galaxy-empty').hidden = list.length > 0;
-  const signature = list.map((c) => c.id).join(',');
-  if (signature !== galaxy.signature) {
-    galaxy.signature = signature;
-    galaxy.setData(list);
+  const canvas = $('#orbit-galaxy');
+  const empty = $('#galaxy-empty');
+  canvas.hidden = orbitFailed;
+  orbitAtlas?.setActive(!orbitFailed);
+  if (!orbitAtlas && !orbitLoading && !orbitFailed) {
+    orbitLoading = true;
+    import('./starfield/atlas.js').then(({ createOrbitAtlas }) => {
+      orbitAtlas = createOrbitAtlas(canvas, $('#orbit-label'), {
+        kinds: KINDS,
+        onSelect: id => selectCard(id, { trigger: canvas }),
+        onZoom: scale => { $('#atlas-scale').textContent = `${scale.toFixed(2)}×`; },
+        onLost: () => { orbitFailed = true; renderStage(); },
+      });
+      renderStage();
+    }).catch(() => { orbitFailed = true; renderStage(); });
   }
-  galaxy.start();
-  renderGalaxyLegend();
-}
-
-function renderGalaxyLegend() {
-  const host = $('#galaxy-legend');
-  if (!host || !galaxy) return;
-  const counts = galaxy.kindCounts ?? {};
-  const parts = Object.keys(GALAXY_KIND)
-    .filter((k) => counts[k])
-    .map(
-      (k) =>
-        `<span style="color:${GALAXY_COLOR[k]}"><i style="background:${GALAXY_COLOR[k]}"></i>${GALAXY_KIND[k]} ${counts[k]}</span>`,
-    );
-  // 独立成团的标签单独列一行：它已经从「自己」里分出去了，混在一起会让人数不上
-  for (const [tag, color] of Object.entries(GALAXY_TAG_COLOR)) {
-    const n = cards().filter((c) => (c.tags ?? []).includes(tag)).length;
-    if (n >= 3) parts.push(`<span style="color:${color}"><i style="background:${color}"></i>${tag} ${n}</span>`);
+  const nodes = [];
+  for (const kind of KINDS) {
+    const group = list.filter(card => card.kind === kind.id).sort((left,right) => left.createdAt.localeCompare(right.createdAt) || left.id.localeCompare(right.id));
+    for (const card of group) {
+      const last = Math.max(Date.parse(card.lastUsedAt) || 0, Date.parse(card.lastPrimedAt) || 0);
+      nodes.push({ id: card.id, cluster: card.kind, title: card.text, tags: card.tags, weight: card.weight,
+        days: last ? Math.max(0, Math.floor((Date.now()-last)/86400000)) : 3650, related: [...(card.supersedes ?? []), ...(card.summaryOf ?? [])] });
+    }
   }
-  host.innerHTML = parts.join('');
+  const signature = JSON.stringify(nodes);
+  if (orbitAtlas && signature !== orbitSignature) { orbitAtlas.setCards(nodes); orbitSignature = signature; }
+  orbitAtlas?.update(S.selected, Boolean(S.query));
+  const ready = orbitAtlas && !orbitFailed;
+  empty.hidden = Boolean(nodes.length && ready);
+  empty.textContent = !ready ? (orbitFailed ? '此设备无法绘制星图，请切换「列表」。' : '正在加载记忆星河…') : nodes.length ? '' : '这里没有匹配的记忆，可清除筛选或新建记忆。';
+  $('#atlas-count').textContent = `符合条件 ${list.length} 条　·　图上展示 ${ready ? nodes.length : 0} 条`;
 }
 
 let graph = null;
@@ -2096,51 +1330,39 @@ function renderTable() {
 
 /* ── 对话原文 ───────────────────────────────────────── */
 
-function archiveBar() {
-  const retention = S.snap?.archive?.retention ?? 90;
-  const hint = S.withArchive
-    ? `连${retention ? ` ${retention} 天内` : '全部'}的归档一起搜`
-    : '只搜最近 7 天；更早的句子在归档里，勾上就能搜到';
-  return `<div class="turns-bar">
-    <label class="switch"><input type="checkbox" id="turns-archive" ${S.withArchive ? 'checked' : ''} /><span>含归档</span></label>
-    <span class="dim">${hint}</span>
-  </div>`;
-}
+const chat = { owner: true, fish: false, rows: new Map(), before: undefined, fetching: false, revision: 0, error: '', selected: new Set(), removing: false };
 
-function turnRow(t) {
-  return `<div class="turn">
-    <div><time>${fmtTime(t.ts).slice(6)}</time><div class="who">${esc(shortSender(t.sender))}</div></div>
-    <div class="msg">${highlight(t.text.slice(0, 600), S.query)}</div>
-    <button class="turn-del" data-cursor="${t.cursor}" title="删掉这条原文" aria-label="删掉这条原文">×</button>
-  </div>`;
-}
-
-function bindArchiveToggle() {
-  const box = $('#turns-archive');
-  if (!box) return;
-  box.addEventListener('change', () => {
-    S.withArchive = box.checked;
-    localStorage.setItem('mcore-archive', S.withArchive ? '1' : '0');
-    S.archive = null;
-    S.archiveQ = '';
-    renderTurns();
-    if (S.withArchive && S.query) void ensureArchive(S.query);
-  });
-}
-
-/** 归档不进快照，勾了「含归档」且有搜索词时才按需拉一次。 */
-async function ensureArchive(query) {
-  if (!S.withArchive || !query) return;
-  if (S.archiveQ === query && S.archive) return;
-  S.archiveQ = query;
-  S.archive = null;
-  const days = S.snap?.archive?.retention || 3650;
+async function loadFish(older = false) {
+  if (chat.fetching || !chat.fish || (older && !chat.before)) return;
+  chat.fetching = true;
+  const revision = chat.revision;
+  chat.error = '';
   try {
-    const rows = await api(`/api/archive?q=${encodeURIComponent(query)}&days=${days}&limit=40`);
-    if (S.query !== query) return;
-    S.archive = Array.isArray(rows) ? rows : [];
+    const page = await api('/api/turns/fish' + (older ? `?before=${chat.before}` : ''));
+    if (revision !== chat.revision) return;
+    if (older || chat.before === undefined) chat.before = page.before;
+    for (const row of page.rows) chat.rows.set(row.cursor, { ...row, fish: true });
+  } catch (err) { chat.error = `读取鱼的回复失败：${err.message}`; }
+  finally { chat.fetching = false; if (S.view === 'turns') renderTurns(); }
+}
+
+function turnRow(turn) {
+  const role = turn.fish ? 'fish' : 'owner';
+  const speaker = turn.fish ? '鱼' : '主人';
+  const key = `${role}:${turn.cursor}`;
+  const time = fmtTime(turn.ts).slice(6);
+  return `<div class="chat-line ${role}"><label class="chat-check"><input type="checkbox" data-turn="${key}" aria-label="选择${speaker} ${time} 的发言" ${chat.selected.has(key) ? 'checked' : ''}></label><div class="chat-bubble"><header><b>${speaker}</b><time>${time}</time>${turn.fish ? '' : `<span>${esc(shortSender(turn.sender))}${turn.archive ? ' · 归档' : ''}</span>`}</header><p>${highlight(turn.text, S.query)}</p></div></div>`;
+}
+
+async function ensureArchive(query) {
+  if (!chat.owner || !S.withArchive || !query || S.archiveQ === query) return;
+  S.archiveQ = query;
+  try {
+    const rows = await api(`/api/archive?q=${encodeURIComponent(query)}&days=${S.snap?.archive?.retention || 3650}&limit=40`);
+    if (S.archiveQ !== query) return;
+    S.archive = rows;
   } catch (err) {
-    if (S.query !== query) return;
+    if (S.archiveQ !== query) return;
     S.archive = [];
     toast(`翻归档失败：${err.message}`, true);
   }
@@ -2149,85 +1371,63 @@ async function ensureArchive(query) {
 
 function renderTurns() {
   const host = $('#view-turns');
-  const toks = tokens(S.query);
-  const matched = (S.snap?.turns ?? []).filter((t) => matches(t.text, toks)).slice().reverse();
-  const wantArchive = S.withArchive && Boolean(S.query);
-  const archiving = wantArchive && (S.archiveQ !== S.query || S.archive === null);
-  const archived = wantArchive && S.archiveQ === S.query ? (S.archive ?? []) : [];
-
-  if (!matched.length && !archived.length && !archiving) {
-    const dbg = S.snap?.state?.captureDebug;
-    let hint = '在插件设置里确认「存对话原文」是开的，聊几句就会出现在这里。';
-    if (dbg && dbg.scanned && !dbg.kept) {
-      const keys = (dbg.keys ?? []).map((k) => esc(k)).join('、') || '无';
-      hint = `上次扫了 ${dbg.scanned} 条外部事件，一条都没留下——被「算作对话的来源」白名单挡掉了（样例：${keys}），把这几个 key 加进设置里的正则就行。`;
-    }
-    const sub = S.query
-      ? S.withArchive
-        ? '归档里也没有。'
-        : '最近 7 天里没有。更早的句子在归档里，勾上「含归档」再搜一次。'
-      : hint;
-    host.innerHTML = `<div class="turns-wrap">${archiveBar()}<div class="empty"><p>${
-      S.query ? '没有匹配的对话。' : '还没有存下对话原文。'
-    }</p><p class="dim">${sub}</p></div></div>`;
-    bindArchiveToggle();
-    return;
-  }
-  // 全量拼 DOM 在 1000 条时会明显卡：先渲染最近 200 条，要更多再点。
-  // 分组按匹配总数算，组头显示「已显示/该天总数」，不让人误以为那天只有这么几句。
+  const query = tokens(S.query);
+  const archive = chat.owner && S.withArchive && Boolean(S.query);
+  const ownerRows = chat.owner ? (S.snap?.turns ?? []).filter(turn => matches(turn.text, query)) : [];
+  const combined = new Map(ownerRows.map(turn => [`owner:${turn.cursor}`, turn]));
+  if (archive && S.archiveQ === S.query) for (const turn of S.archive ?? []) if (!combined.has(`owner:${turn.cursor}`)) combined.set(`owner:${turn.cursor}`, { ...turn, archive: true });
+  if (chat.fish) for (const turn of chat.rows.values()) if (matches(turn.text, query)) combined.set(`fish:${turn.cursor}`, turn);
+  const rows = [...combined.values()].sort((a,b) => Date.parse(b.ts) - Date.parse(a.ts) || b.cursor - a.cursor);
   const groups = new Map();
-  for (const t of matched) {
-    const key = dayKey(t.ts);
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(t);
+  for (const turn of rows.slice(0, S.turnsLimit)) {
+    const day = dayKey(turn.ts);
+    if (!groups.has(day)) groups.set(day, []);
+    groups.get(day).push(turn);
   }
-  const limit = Math.max(TURNS_PAGE, Math.min(S.turnsLimit ?? TURNS_PAGE, matched.length));
-  let remain = limit;
-  const parts = [];
-  for (const [key, items] of groups) {
-    if (remain <= 0) break;
-    const take = items.slice(0, remain);
-    remain -= take.length;
-    parts.push(`
-      <div class="day-group">
-        <div class="day-head"><b>${dayLabel(key)}</b><span>${
-          take.length === items.length ? `${items.length} 条` : `${take.length} / ${items.length} 条`
-        }</span></div>
-        ${take.map(turnRow).join('')}
-      </div>`);
-  }
-  // 归档命中按天分组：行里只显示时分，日期靠组头，避免窄列里塞不下「09-28 08:22」
-  const archGroups = new Map();
-  for (const t of archived) {
-    const key = dayKey(t.ts);
-    if (!archGroups.has(key)) archGroups.set(key, []);
-    archGroups.get(key).push(t);
-  }
-  const archiveBlock = archiving
-    ? '<div class="day-group archive"><div class="day-head"><b>更早 · 归档</b><span>搜索中…</span></div></div>'
-    : archGroups.size
-      ? `<div class="archive-head">更早 · 归档<span>${archived.length} 条</span></div>${[...archGroups.entries()]
-          .map(
-            ([key, items]) => `<div class="day-group archive">
-              <div class="day-head"><b>${dayLabel(key)}</b><span>${items.length} 条</span></div>
-              ${items.map((t) => turnRow(t)).join('')}
-            </div>`,
-          )
-          .join('')}`
-      : wantArchive
-        ? '<p class="turns-none dim">归档里没有匹配的句子。</p>'
-        : '';
-  const more =
-    matched.length > limit
-      ? `<button class="btn turns-more" id="turns-more">还有 ${matched.length - limit} 条 · 继续加载</button>`
-      : '';
-  host.innerHTML = `<div class="turns-wrap">${archiveBar()}${parts.join('')}${archiveBlock}${more}</div>`;
-  bindArchiveToggle();
-  $('#turns-more')?.addEventListener('click', () => {
-    S.turnsLimit = limit + TURNS_PAGE;
-    renderTurns();
-  });
-  if (archiving) void ensureArchive(S.query);
+  const fetching = chat.fish && chat.fetching || archive && (S.archiveQ !== S.query || !S.archive);
+  const empty = !chat.owner && !chat.fish ? '请选择要查看的说话人。' : fetching ? '正在读取对话…' : S.query ? '已加载的记录中没有匹配的对话。' : '还没有可回看的发言。';
+  host.innerHTML = `<div class="turns-wrap"><div class="chat-tools">
+    <label><input type="checkbox" id="turn-owner" ${chat.owner ? 'checked' : ''}>主人说的</label>
+    <label><input type="checkbox" id="turn-fish" ${chat.fish ? 'checked' : ''}>鱼说的</label>
+    <label><input type="checkbox" id="turns-archive" ${chat.owner && S.withArchive ? 'checked' : ''}>含主人归档</label>
+    <button class="btn" id="turn-remove" ${!chat.selected.size || chat.removing ? 'disabled' : ''}>删除所选（${chat.selected.size}）</button>
+    <p class="chat-note">最近发言在上：鱼在左，主人在右。主人一侧显示已保存的原文；搜索时可勾选归档。鱼的回复只供回看。</p></div>
+    ${[...groups].map(([day, items]) => {
+      const fishCount = items.filter(turn => turn.fish).length;
+      return `<section class="day-group"><div class="day-head"><b>${dayLabel(day)}</b><span>当前显示：${[chat.owner && `主人 ${items.length - fishCount} 条`, chat.fish && `鱼 ${fishCount} 条`].filter(Boolean).join(' · ')}</span></div>${items.map(turnRow).join('')}</section>`;
+    }).join('') || `<p class="chat-empty" role="status">${empty}</p>`}
+    ${rows.length > S.turnsLimit ? '<button class="btn" id="turns-more">显示更多对话</button>' : ''}
+    ${chat.fish && chat.error ? `<p role="status">${esc(chat.error)}</p><button class="btn" id="fish-retry">重试读取</button>` : ''}
+    ${chat.fish && chat.before ? `<button class="btn" id="fish-older" ${chat.fetching ? 'disabled' : ''}>加载更早的鱼回复</button>` : ''}</div>`;
+  if (archive && S.archiveQ !== S.query) void ensureArchive(S.query);
+  if (chat.fish && chat.before === undefined && !chat.fetching && !chat.error) void loadFish();
+}
+
+async function removeSelectedTurns() {
+  if (!chat.selected.size || chat.removing) return;
+  const owner = [], fish = [];
+  for (const key of chat.selected) { const [role, id] = key.split(':'); (role === 'fish' ? fish : owner).push(Number(id)); }
+  const dialog = document.createElement('dialog');
+  dialog.className = 'turn-dialog';
+  dialog.setAttribute('aria-labelledby', 'turn-dialog-title');
+  dialog.innerHTML = `<form method="dialog"><h2 id="turn-dialog-title">处理所选记录？</h2><p>从记忆核心删除 <b>${owner.length}</b> 条主人原文；从本页隐藏 <b>${fish.length}</b> 条鱼回复。</p><p>不删除宿主聊天记录，也不更改已生成的记忆卡。主人原文删除后不能在本页撤销。</p><footer><button class="btn" value="cancel" autofocus>取消</button><button class="btn" value="confirm">确认${owner.length ? '删除' : '隐藏'}</button></footer></form>`;
+  document.body.append(dialog);
+  dialog.showModal();
+  await new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
+  const confirmed = dialog.returnValue === 'confirm';
+  dialog.remove();
+  if (!confirmed) { $('#turn-remove')?.focus(); return; }
+  chat.removing = true;
+  try {
+    const result = await api('/api/turns/remove', { method: 'POST', body: JSON.stringify({ owner, fish }) });
+    chat.revision++;
+    chat.selected.clear();
+    for (const id of fish) chat.rows.delete(id);
+    S.archiveQ = ''; S.archive = null;
+    await load();
+    toast(`已删除 ${result.removed} 条主人原文，隐藏 ${result.hidden} 条鱼回复。`);
+  } catch (err) { toast(`处理失败：${err.message}`, true); }
+  finally { chat.removing = false; if (S.view === 'turns') renderTurns(); }
 }
 
 function shortSender(key) {
@@ -2314,16 +1514,17 @@ async function openDoc(path) {
 function renderInspector() {
   if (S.view === 'docs' && S.docSel) return renderDocInspector();
   const card = selectedCard();
-  if (!card) return renderOverview();
+  if (!card) return atlasPage && libraryView() ? renderAtlasOverview() : renderOverview();
   const k = kindOf(card.kind);
   const related = relatedTo(card);
   el.inspBody.innerHTML = `
+    ${atlasPage ? `<button class="atlas-return" id="atlas-return">← 返回${atlasFiltered() ? '搜索与筛选结果' : '观察记录'}</button>` : ''}
     <div class="insp-head">
       <span class="card-kind"><i style="background:var(${k.css})"></i>${k.label}</span>
       ${isRetired(card) ? '<span class="card-kind retired">已退休</span>' : ''}
       <div style="display:flex;gap:4px">
         ${isRetired(card) ? '' : `<button class="btn tiny ghost" id="btn-edit">${S.editing ? '取消' : '编辑'}</button>`}
-        <button class="icon-btn tiny" id="btn-copy" title="复制内容">⧉</button>
+        <button class="icon-btn tiny" id="btn-copy" title="复制内容" aria-label="复制内容">⧉</button>
         <button class="icon-btn tiny" id="btn-insp-collapse" title="收起右栏 (I)" aria-label="收起右栏">›</button>
       </div>
     </div>
@@ -2348,9 +1549,11 @@ function renderInspector() {
           </div>`
         : `<div class="card-text">${highlight(card.text, S.query)}</div>`
     }
+    ${atlasPage && !S.editing ? `<section class="atlas-source"><small>记录时附近的主人原话</small>${card.src?.text ? `<blockquote>${esc(card.src.text)}</blockquote>` : `<p>${card.src ? '未保存原话摘录。' : '这条记忆没有可核对的原文。'}</p>`}${card.src ? '<button class="btn tiny" id="atlas-context">核对原文上下文</button>' : ''}</section>` : ''}
     <div class="card-meta">
       <div class="kv"><span>记于</span><b>${fmtTime(card.createdAt)} · ${relative(card.createdAt)}</b></div>
       <div class="kv"><span>权重</span><b>${card.weight.toFixed(2)}</b></div>
+      ${card.keepLongTerm === true ? '<div class="kv"><span>保留策略</span><b>长期保留 · 不进冷层</b></div>' : ''}
       <div class="kv"><span>来源</span><b>${esc(sourceLabel(card.source))}</b></div>
       <div class="kv"><span>被想起</span><b>${card.uses || 0} 次${card.lastUsedAt ? ` · 最近 ${relative(card.lastUsedAt)}` : ''}</b></div>
       ${card.dueAt ? `<div class="kv"><span>${card.done ? '已完成' : '截止'}</span><b>${fmtTime(card.dueAt)}</b></div>` : ''}
@@ -2358,13 +1561,16 @@ function renderInspector() {
     </div>
     <div class="card-actions">
       <button class="btn tiny" id="btn-ask">相关记忆</button>
+      ${isRetired(card) ? '' : `<button class="btn tiny" id="btn-keep">${card.keepLongTerm === true ? '取消长期保留' : '长期保留'}</button>`}
+      <details class="atlas-more"><summary>更多操作</summary>
       ${
         isRetired(card)
           ? `<button class="btn tiny" id="btn-restore">恢复这条</button>`
           : `<button class="btn tiny" id="btn-retire">退休</button>`
       }
-      <button class="btn tiny danger" id="btn-purge">彻底删除</button>
+      <button class="btn tiny danger" id="btn-purge">彻底删除</button></details>
     </div>
+    ${summarySourcesHtml(card)}
     ${lineageHtml(card)}
     ${
       related.length
@@ -2379,6 +1585,8 @@ function renderInspector() {
     }
   `;
 
+  $('#atlas-return')?.addEventListener('click', () => selectCard(null));
+  $('#atlas-context')?.addEventListener('click', () => openSourceContext(card));
   if (S.editing) {
     $('#edit-text').value = card.text;
     $('#edit-weight').addEventListener('input', (e) => {
@@ -2391,6 +1599,10 @@ function renderInspector() {
   $('#btn-edit')?.addEventListener('click', () => {
     S.editing = !S.editing;
     renderInspector();
+  });
+  $('#btn-keep')?.addEventListener('click', () => {
+    const keepLongTerm = card.keepLongTerm !== true;
+    void patchCard(card.id, { keepLongTerm }, keepLongTerm ? '已设为长期保留，不再沉到冷层' : '已取消长期保留，不会删除这条记忆');
   });
   $('#btn-copy').addEventListener('click', async () => {
     try {
@@ -2452,7 +1664,7 @@ function renderDocInspector() {
       <span class="card-kind">文件</span>
       <div style="display:flex;gap:4px">
         <button class="icon-btn tiny" id="btn-insp-collapse" title="收起右栏 (I)" aria-label="收起右栏">›</button>
-        <button class="icon-btn tiny" id="doc-close" title="关闭">×</button>
+        <button class="icon-btn tiny" id="doc-close" title="关闭" aria-label="关闭文件详情">×</button>
       </div>
     </div>
     ${doc ? `<div class="card-text" style="max-height:60vh;overflow:auto;font-size:12.5px">${esc(doc.text)}</div>
@@ -2466,6 +1678,38 @@ function renderDocInspector() {
     setInspCollapsed(true);
     render();
   });
+}
+
+async function openSourceContext(card) {
+  openModal('记录时附近的主人原文', '<p role="status" id="source-reading">正在核对对应记录…</p>', '<button class="btn" id="source-return">返回记忆档案</button>');
+  $('#source-return').onclick = closeModal;
+  const pending = $('#source-reading');
+  try {
+    const rows = await api(`/api/source-context?card=${encodeURIComponent(card.id)}`);
+    if (!pending.isConnected) return;
+    el.modalBody.innerHTML = rows.length ? `<p class="dim">同一来源、同一天、前后半小时内已保存的主人发言。高亮的是写卡时附近的那句，并非整张卡的证明。</p>${rows.map(row => `<div class="atlas-quote ${row.cursor === card.src.cursor ? 'anchor' : ''}"><small>${fmtTime(row.ts)}${row.cursor === card.src.cursor ? ' · 对应原文' : ''}</small><p>${esc(row.text)}</p></div>`).join('')}` : '<p>对应原文已删除或不可用。没有用相似的聊天代替。</p>';
+  } catch { if (pending.isConnected) pending.textContent = '暂时无法读取原文，请稍后重试。'; }
+}
+
+function atlasFiltered() {
+  return Boolean(S.query.trim() || S.kinds.size || S.scope || S.tag || S.minWeight || S.range !== 'all' || S.status !== 'active');
+}
+
+function renderAtlasOverview() {
+  const list = filtered();
+  const searching = atlasFiltered();
+  const section = (title, rows) => rows.length ? `<section class="atlas-group"><h3>${title}</h3>${rows.map(card => `<button data-atlas-card="${esc(card.id)}"><small>${kindOf(card.kind).label} · ${fmtTime(card.createdAt)}</small><span>${highlight(card.text, S.query)}</span></button>`).join('')}</section>` : '';
+  const recent = [...list].sort((a,b) => b.createdAt.localeCompare(a.createdAt));
+  const recallTime = card => Math.max(Date.parse(card.lastUsedAt) || 0, Date.parse(card.lastPrimedAt) || 0);
+  const groups = searching ? section(`符合条件 · ${list.length} 条`, recent) : [
+    section('长期保留', recent.filter(card => card.keepLongTerm).slice(0,1)),
+    section('最近被想起', list.filter(recallTime).sort((a,b) => recallTime(b)-recallTime(a)).slice(0,2)),
+    section('待完成的承诺', list.filter(card => card.kind === 'promise' && !card.done).sort((a,b) => (a.dueAt || '9999').localeCompare(b.dueAt || '9999')).slice(0,1)),
+    section('最近记下', recent.slice(0,3)),
+  ].join('');
+  el.inspBody.innerHTML = `<div class="atlas-read-head"><small>FIELD JOURNAL</small><h2>${searching ? '搜索与筛选结果' : '观察记录'}</h2><button class="icon-btn" id="btn-insp-collapse" aria-label="收起阅读栏">›</button></div>${groups || '<p class="dim">暂无记录。可以换个关键词，或点「新记忆」。</p>'}`;
+  bindInspCollapse();
+  el.inspBody.querySelectorAll('[data-atlas-card]').forEach(button => button.onclick = () => selectCard(button.dataset.atlasCard));
 }
 
 function renderOverview() {
@@ -2538,14 +1782,14 @@ function renderOverview() {
 }
 
 function sourceLabel(src) {
-  return { tool: '聊天时写下', map: '记忆地图里手填', import: '旧插件导入', script: '系统' }[src] ?? src ?? '—';
+  return { tool: '聊天时写下', map: '记忆地图里手填', import: '旧插件导入', script: '系统', review: '整理建议提炼' }[src] ?? src ?? '—';
 }
 
 /* 表格里只放得下短名，完整语义留给 title */
 function sourceShort(src) {
   if (!src) return '—';
   if (src.startsWith('import:')) return `导入·${src.slice(7).replace(/^(private-|memory-)/, '')}`;
-  return { tool: '聊天', map: '手填', script: '系统' }[src] ?? src;
+  return { tool: '聊天', map: '手填', script: '系统', review: '提炼' }[src] ?? src;
 }
 
 function toLocalInput(iso) {
@@ -2579,6 +1823,17 @@ function relatedTo(card) {
     });
   }
   return scored.sort((a, b) => b.score - a.score).slice(0, 4);
+}
+
+function summarySourcesHtml(card) {
+  if (!Array.isArray(card.summaryOf) || !card.summaryOf.length) return '';
+  const byId = new Map(cards().map((item) => [item.id, item]));
+  return `<div class="lineage"><h3>提炼所依据的原卡</h3>${card.summaryOf.map((id) => {
+    const item = byId.get(id);
+    return item
+      ? `<button class="related-item" data-goto="${esc(id)}">${esc(item.text.slice(0, 70))}${item.text.length > 70 ? '…' : ''}</button>`
+      : `<p class="lineage-note">原卡不可用 · ${esc(id.slice(0, 8))}</p>`;
+  }).join('')}</div>`;
 }
 
 function lineageHtml(card) {
@@ -2628,6 +1883,7 @@ async function saveCard(card) {
 async function patchCard(id, patch, msg) {
   try {
     await api(`/api/cards/${id}`, { method: 'PATCH', body: JSON.stringify(patch) });
+    if (typeof patch.keepLongTerm === 'boolean') S.health = null;
     toast(msg);
     await load();
   } catch (err) {
@@ -2636,6 +1892,143 @@ async function patchCard(id, patch, msg) {
 }
 
 /* ── 体检 ───────────────────────────────────────────── */
+
+async function openChillPreview(trigger) {
+  const limit = S.health?.chill.reviewLimit || 0;
+  trigger.disabled = true;
+  try {
+    const rows = await api('/api/chill');
+    if (S.view !== 'health' || !el.modal.hidden) return;
+    if (!rows.length) {
+      S.health = null;
+      await ensureHealth();
+      return toast('现在没有符合冷层条件的记忆');
+    }
+    openModal('冷层整理预览', `
+      <p class="maint-note">这里列出活动少、权重低且久未被想起的记忆。勾选后才会移入冷层，不删除，搜索仍可找到。</p>
+      <p class="maint-note" id="chill-review-status" role="status">${limit ? `可选最多 ${limit} 张交给本机模型评估。只发送勾选卡片的正文、类型、权重和未活动天数，不发送对话原文。` : '如需模型建议，请先在设置里填写本机 Ollama 模型。'}</p>
+      <div class="maint-group">${rows.map((card) => `<label class="maint-row">
+        <span><b>${esc(kindOf(card.kind).label)}</b> · ${esc(card.text)}<br>
+        <span class="maint-meta">权重 ${card.weight.toFixed(2)} · ${card.idleDays} 天未活动 · 最近活动 ${fmtTime(card.lastActivityAt)}</span></span>
+        <input type="checkbox" name="chill-id" value="${esc(card.id)}">
+      </label>`).join('')}</div>`,
+    `<button class="btn" id="chill-cancel">取消</button>${limit ? '<button class="btn" id="chill-review" disabled>本机评估</button>' : ''}<button class="btn" id="chill-confirm" disabled>移入冷层（0）</button>`);
+    const selected = () => [...el.modalBody.querySelectorAll('input[name="chill-id"]:checked')].map((input) => input.value);
+    const submit = $('#chill-confirm');
+    const review = $('#chill-review');
+    const status = $('#chill-review-status');
+    let busy = false;
+    const sync = () => {
+      const n = selected().length;
+      submit.disabled = busy || !n;
+      submit.textContent = `移入冷层（${n}）`;
+      if (review) review.disabled = busy || !n || n > limit;
+    };
+    el.modalBody.querySelector('.maint-group').addEventListener('change', sync);
+    $('#chill-cancel').addEventListener('click', closeModal);
+    review?.addEventListener('click', async () => {
+      const ids = selected();
+      const submitted = ids.map((id) => rows.find((row) => row.id === id));
+      busy = true;
+      sync();
+      status.textContent = `正在用本机模型评估 ${ids.length} 张记忆…此操作不修改卡片。`;
+      try {
+        const draft = await api('/api/chill/review', { method: 'POST', body: JSON.stringify({ refs: submitted.map(({ id, stamp }) => ({ id, stamp })) }) });
+        if (!el.modal.hidden && status.isConnected) openChillSuggestions(draft, submitted);
+      } catch (err) {
+        status.textContent = err.message;
+      } finally {
+        busy = false;
+        if (!el.modal.hidden && status.isConnected) sync();
+      }
+    });
+    submit.addEventListener('click', async () => {
+      const ids = selected();
+      if (!ids.length) return;
+      closeModal();
+      try {
+        const { changed } = await api('/api/chill', { method: 'POST', body: JSON.stringify({ ids }) });
+        S.health = null;
+        await load();
+        toast(`${changed} 张已沉到冷层${changed < ids.length ? `，${ids.length - changed} 张已不符合条件，未移动` : ''}`);
+      } catch (err) {
+        toast(`整理失败：${err.message}`, true);
+      }
+    });
+  } catch (err) {
+    toast(`预览读不出来：${err.message}`, true);
+  } finally {
+    trigger.disabled = false;
+  }
+}
+
+function openChillSuggestions(draft, rows) {
+  const labels = { keep: '长期保留', summarize: '新建摘要', chill: '移入冷层', unsure: '拿不准 · 不操作' };
+  openModal('整理建议', `
+    <p class="maint-note">建议尚未应用。请核对理由和原卡，仅勾选你认可的操作。新建摘要不会覆盖、退休或移动原卡。</p>
+    <p id="review-apply-status" class="maint-note" role="status"></p>
+    <div class="maint-group">${draft.suggestions.map((item, index) => `<label class="maint-row">
+      <span><b>${esc(labels[item.action])}</b> · ${esc(item.reason)}
+        ${item.sources.map((number) => `<br><span class="maint-meta">原卡 ${number}：</span>${esc(rows[number - 1].text)}`).join('')}
+        ${item.summary ? `<br><b>摘要：</b>${esc(item.summary)}` : ''}</span>
+      ${item.action === 'unsure' ? '' : `<input type="checkbox" name="review-action" value="${index}">`}
+    </label>`).join('')}</div>`,
+  '<button class="btn" id="review-dismiss">关闭</button><button class="btn primary" id="review-apply" disabled>应用所选（0）</button>');
+  const selected = () => [...el.modalBody.querySelectorAll('input[name="review-action"]:checked')].map((input) => Number(input.value));
+  const apply = $('#review-apply');
+  const status = $('#review-apply-status');
+  let busy = false;
+  const sync = () => {
+    const count = selected().length;
+    apply.disabled = busy || !count;
+    apply.textContent = `应用所选（${count}）`;
+  };
+  el.modalBody.querySelector('.maint-group').addEventListener('change', sync);
+  $('#review-dismiss').addEventListener('click', closeModal);
+  apply.addEventListener('click', async () => {
+    busy = true;
+    sync();
+    try {
+      const result = await api('/api/chill/review/apply', { method: 'POST', body: JSON.stringify({ id: draft.id, selected: selected() }) });
+      if (status.isConnected) closeModal();
+      S.health = null;
+      await load();
+      toast(`长期保留 ${result.kept} 张，归冷 ${result.chilled} 张，新建 ${result.summarized} 张摘要${result.duplicate ? `，跳过 ${result.duplicate} 条重复摘要` : ''}`);
+    } catch (err) {
+      status.textContent = err.message;
+    } finally {
+      busy = false;
+      if (!el.modal.hidden && status.isConnected) sync();
+    }
+  });
+}
+
+async function openKeepSuggestions(trigger) {
+  trigger.disabled = true;
+  try {
+    const rows = await api('/api/keep-suggestions');
+    if (S.view !== 'health' || !el.modal.hidden) return;
+    trigger.disabled = false;
+    trigger.focus();
+    renderKeepSuggestions(rows);
+  } catch (err) {
+    toast(`建议读不出来：${err.message}`, true);
+  } finally {
+    trigger.disabled = false;
+  }
+}
+
+function renderKeepSuggestions(rows) {
+  const empty = '<p>还没有。她在自我意识里想到重要的事，才会记一笔。</p>';
+  openModal('她自己保留的记忆', `
+    <p class="maint-note">她独处时觉得重要的经历，已经自己标成长期保留。不改变权重，也不删卡；要撤销就到卡片详情里取消「长期保留」。</p>
+    ${rows.length ? `<div class="maint-group">${rows.map((row, index) => `<div class="maint-row keep-suggestion">
+      <div class="keep-suggestion-copy"><b>记忆 ${index + 1}</b> · ${esc(fmtTime(row.ts))}<br>
+      ${esc(row.text)}<br><b>她的理由：</b>${esc(row.reason)}</div>
+    </div>`).join('')}</div>` : empty}`,
+  '<button class="btn" id="keep-close" type="button">关闭</button>');
+  $('#keep-close').addEventListener('click', closeModal);
+}
 
 async function ensureHealth() {
   if (S.health) return;
@@ -2747,17 +2140,22 @@ function renderHealth() {
 
     <section class="h-block">
       <h3>冷层
-        ${h.chill.eligible ? `<button class="btn tiny" id="h-chill">沉下去（${h.chill.eligible}）</button>` : ''}
+        ${h.chill.eligible ? `<button class="btn tiny" id="h-chill">预览整理（${h.chill.eligible}）</button>` : ''}
         ${h.chill.cold ? `<button class="btn tiny" id="h-warm">全部回暖（${h.chill.cold}）</button>` : ''}
       </h3>
       <div class="h-line">
         <span>冷层里 <b>${h.chill.cold}</b> 条</span>
         <span class="dim">${
           h.chill.afterDays
-            ? `超过 ${h.chill.afterDays} 天没被想起的低权重记忆会沉下去；搜索仍然找得到，不删除`
+            ? `超过 ${h.chill.afterDays} 天没被想起的低权重记忆可沉到冷层；长期保留的不沉，搜索仍找得到，不删除`
             : '自动分层已关闭（chillAfterDays = 0）'
         }</span>
       </div>
+    </section>
+
+    <section class="h-block">
+      <h3>她自己保留的记忆 <button class="btn tiny" id="h-keep-suggestions">查看记录</button></h3>
+      <p class="maint-note">独处时她觉得某段经历重要，就直接标成长期保留，不再等你确认。</p>
     </section>
 
     <section class="h-block">
@@ -2773,19 +2171,9 @@ function renderHealth() {
   const fix = $('#h-fix-promises');
   if (fix) fix.addEventListener('click', () => void openMaintenance('promises'));
   const chillBtn = $('#h-chill');
-  if (chillBtn) {
-    chillBtn.addEventListener('click', async () => {
-      if (!confirm(`把 ${h.chill.eligible} 张很久没被想起的低权重记忆沉到冷层？不删除，随时能回暖。`)) return;
-      try {
-        const res = await api('/api/chill', { method: 'POST', body: '{}' });
-        S.health = null;
-        await load();
-        toast(`${res?.changed ?? 0} 张已沉到冷层`);
-      } catch (err) {
-        toast(`失败：${err.message}`, true);
-      }
-    });
-  }
+  if (chillBtn) chillBtn.addEventListener('click', () => void openChillPreview(chillBtn));
+  const keepBtn = $('#h-keep-suggestions');
+  keepBtn.addEventListener('click', () => void openKeepSuggestions(keepBtn));
   const warmBtn = $('#h-warm');
   if (warmBtn) {
     warmBtn.addEventListener('click', async () => {
@@ -2821,19 +2209,34 @@ function renderHealth() {
 /* ── 视图切换与渲染 ─────────────────────────────────── */
 
 function renderStage() {
-  localStorage.setItem('mcore-view2', S.view);
-  if (S.view !== 'galaxy') galaxy?.stop();
+  if (atlasPage) {
+    if (S.view !== 'galaxy') orbitAtlas?.setActive(false);
+    document.body.toggleAttribute('data-immersive', immersiveAtlas());
+    document.body.dataset.area = libraryView() ? 'library' : S.view;
+    el.search.placeholder = S.view === 'turns' ? '搜索对话原文…' : S.view === 'docs' ? '搜索文件名…' : '搜索记忆或标签…';
+    el.search.setAttribute('aria-label', el.search.placeholder);
+    if (libraryView()) {
+      $('#atlas-mode').value = S.view;
+      $('#atlas-kinds').innerHTML = [{id:'',label:'全部'}, ...KINDS].map(kind => `<button type="button" data-atlas-kind="${kind.id}" aria-pressed="${kind.id ? S.kinds.has(kind.id) : !S.kinds.size}">${kind.id ? `<i style="--dot:var(${kind.css})"></i>` : ''}${kind.label}</button>`).join('');
+    }
+  }
   for (const v of VIEWS) {
     const el = $(`#view-${v}`);
     if (el) el.hidden = S.view !== v;
   }
-  document.querySelectorAll('#tabs .tab').forEach((t) => t.classList.toggle('active', t.dataset.view === S.view));
+  document.querySelectorAll('#tabs .tab').forEach((t) => {
+    const active = t.dataset.view === (atlasPage && libraryView() ? 'galaxy' : S.view);
+    t.classList.toggle('active', active);
+    t.setAttribute('aria-selected', String(active));
+    if (t.dataset.view === 'galaxy') t.setAttribute('aria-controls', `view-${libraryView() ? S.view : 'galaxy'}`);
+    t.tabIndex = active ? 0 : -1;
+  });
 
   if (S.view === 'graph') renderGraph();
   if (S.view === 'timeline') renderTimeline();
   if (S.view === 'table') renderTable();
   if (S.view === 'turns') renderTurns();
-  if (S.view === 'galaxy') renderGalaxy();
+  if (immersiveAtlas()) renderAtlas();
   if (S.view === 'docs') {
     renderDocs();
     ensureDocs();
@@ -2881,9 +2284,32 @@ function move(delta) {
 }
 
 document.addEventListener('keydown', (event) => {
+  if (!el.modal.hidden) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeModal();
+    } else if (event.key === 'Tab') {
+      trapModalFocus(event);
+    }
+    return;
+  }
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName ?? '');
   if (event.key === 'Escape') {
-    if (!el.modal.hidden) return closeModal();
+    if (document.body.dataset.filters === 'open') {
+      event.preventDefault();
+      setFiltersOpen(false);
+      return;
+    }
+    if (immersiveAtlas() && !inspectorCollapsed()) {
+      event.preventDefault();
+      closeStoryInspector();
+      return;
+    }
+    if (narrowInspector.matches && document.body.dataset.insp === 'on') {
+      event.preventDefault();
+      setInspCollapsed(true);
+      return;
+    }
     if (typing) {
       document.activeElement.blur();
       return;
@@ -2901,6 +2327,8 @@ document.addEventListener('keydown', (event) => {
     return;
   }
   if (typing) return;
+  if (immersiveAtlas() && el.inspector.contains(event.target) && (event.key.startsWith('Arrow') || event.key === 'Enter')) return;
+  if (immersiveAtlas() && event.key === 'Enter' && event.target.closest('button')) return;
   if (event.key === '/' || (event.key === 'k' && (event.metaKey || event.ctrlKey))) {
     event.preventDefault();
     el.search.focus();
@@ -2934,9 +2362,7 @@ document.addEventListener('keydown', (event) => {
   }
   if (event.key === 'r') return load();
   if (event.key === 'i') {
-    setInspCollapsed(!S.inspCollapsed);
-    if (!S.inspCollapsed) renderInspector();
-    return;
+    return toggleInspector();
   }
   if (VIEWS.map((_, i) => String(i + 1)).includes(event.key)) {
     const views = VIEWS;
@@ -2949,6 +2375,12 @@ document.addEventListener('keydown', (event) => {
 // 输入框状态立刻更新（清除按钮要跟手），重绘压到 150ms 后。
 let searchTimer = 0;
 el.search.addEventListener('input', () => {
+  if (atlasPage && libraryView()) {
+    S.selected = null;
+    S.editing = false;
+    if (!immersiveAtlas() && (el.search.value.trim() || !narrowInspector.matches)) setInspCollapsed(false);
+  }
+  chat.selected.clear();
   S.query = el.search.value;
   el.searchClear.hidden = !S.query;
   S.turnsLimit = TURNS_PAGE;
@@ -2958,6 +2390,7 @@ el.search.addEventListener('input', () => {
   searchTimer = setTimeout(() => render(), 150);
 });
 el.searchClear.addEventListener('click', () => {
+  chat.selected.clear();
   S.query = '';
   el.search.value = '';
   el.searchClear.hidden = true;
@@ -2968,10 +2401,35 @@ el.searchClear.addEventListener('click', () => {
   render();
 });
 
-document.querySelectorAll('#tabs .tab').forEach((tab) => {
+const areaQueries = new Map();
+const tabs = [...document.querySelectorAll('#tabs .tab')];
+tabs.forEach((tab) => {
   tab.addEventListener('click', () => {
+    const previous = libraryView() ? 'library' : S.view;
+    areaQueries.set(previous, S.query);
     S.view = tab.dataset.view;
+    const area = libraryView() ? 'library' : S.view;
+    if (area !== previous) {
+      S.query = areaQueries.get(area) ?? '';
+      el.search.value = S.query;
+      el.searchClear.hidden = !S.query;
+      S.selected = null;
+      S.editing = false;
+      chat.selected.clear();
+    }
+    if (atlasPage) { setFiltersOpen(false); if (narrowInspector.matches) setInspCollapsed(true); }
     render();
+  });
+  tab.addEventListener('keydown', (event) => {
+    const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+    if (!keys.includes(event.key)) return;
+    event.preventDefault();
+    const visibleTabs = tabs.filter(button => button.getClientRects().length);
+    const index = visibleTabs.indexOf(tab);
+    const nextIndex =
+      event.key === 'Home' ? 0 : event.key === 'End' ? visibleTabs.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + visibleTabs.length) % visibleTabs.length;
+    visibleTabs[nextIndex].focus();
+    visibleTabs[nextIndex].click();
   });
 });
 
@@ -2981,23 +2439,31 @@ $('#view-timeline').addEventListener('click', (event) => {
   selectCard(item.dataset.id);
 });
 
-// 原文单条删除：按钮随行渲染，用事件委托，重绘后不用重新绑定
-$('#view-turns').addEventListener('click', async (event) => {
-  const btn = event.target.closest('.turn-del');
-  if (!btn) return;
-  const cursor = Number(btn.dataset.cursor);
-  if (!Number.isFinite(cursor)) return;
-  if (!confirm('删掉这条原文？只删本地这一行，对方那边不受影响。删了补不回来。')) return;
-  try {
-    const res = await api(`/api/turns/${cursor}`, { method: 'DELETE', body: '{}' });
-    if (!res?.removed) return toast('没找到这条', true);
-    S.archiveQ = '';
-    S.archive = null;
-    await load();
-    toast('已删掉');
-  } catch (err) {
-    toast(`删除失败：${err.message}`, true);
+$('#view-turns').addEventListener('change', event => {
+  const input = event.target;
+  if (input.dataset.turn) {
+    if (input.checked) chat.selected.add(input.dataset.turn); else chat.selected.delete(input.dataset.turn);
+    const button = $('#turn-remove');
+    button.textContent = `删除所选（${chat.selected.size}）`;
+    button.disabled = !chat.selected.size || chat.removing;
+    return;
   }
+  if (input.id === 'turn-owner') chat.owner = input.checked;
+  else if (input.id === 'turn-fish') chat.fish = input.checked;
+  else if (input.id === 'turns-archive') {
+    S.withArchive = input.checked;
+    if (input.checked) chat.owner = true;
+    localStorage.setItem('mcore-archive', S.withArchive ? '1' : '0');
+    S.archiveQ = ''; S.archive = null;
+  } else return;
+  chat.selected.clear(); S.turnsLimit = TURNS_PAGE;
+  renderTurns(); document.getElementById(input.id)?.focus();
+});
+$('#view-turns').addEventListener('click', event => {
+  const id = event.target.closest('button')?.id;
+  if (id === 'turn-remove') void removeSelectedTurns();
+  if (id === 'turns-more') { S.turnsLimit += TURNS_PAGE; renderTurns(); }
+  if (id === 'fish-older' || id === 'fish-retry') void loadFish(Boolean(chat.before));
 });
 
 $('#view-table').addEventListener('click', (event) => {
@@ -3250,21 +2716,88 @@ function renderMaintenance(tab) {
   }
 }
 
+let modalReturnFocus = null;
+
+function modalFocusables() {
+  return [...el.modal.querySelectorAll(
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  )].filter((node) => !node.hidden && node.getClientRects().length > 0);
+}
+
+function trapModalFocus(event) {
+  const items = modalFocusables();
+  if (!items.length) {
+    event.preventDefault();
+    return;
+  }
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (!el.modal.contains(document.activeElement)) {
+    event.preventDefault();
+    first.focus();
+    return;
+  }
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 function openModal(title, bodyHtml, footHtml) {
+  if (el.modal.hidden) modalReturnFocus = document.activeElement;
   el.modalTitle.textContent = title;
   el.modalBody.innerHTML = bodyHtml;
   el.modalFoot.innerHTML = footHtml;
   el.modal.hidden = false;
+  const first =
+    el.modalBody.querySelector('textarea, input, select, button:not([disabled])') ??
+    el.modalFoot.querySelector('button:not([disabled])') ??
+    $('#modal-close');
+  first?.focus();
 }
 
 function closeModal() {
+  if (el.modal.hidden) return;
   el.modal.hidden = true;
+  if (modalReturnFocus?.isConnected) modalReturnFocus.focus();
+  modalReturnFocus = null;
 }
 
 $('#modal-close').addEventListener('click', closeModal);
 el.modal.addEventListener('click', (e) => {
   if (e.target === el.modal) closeModal();
 });
+
+$('#btn-filters')?.addEventListener('click', () => {
+  setFiltersOpen(document.body.dataset.filters !== 'open');
+});
+$('#atlas-filter')?.addEventListener('click', () => setFiltersOpen(document.body.dataset.filters !== 'open'));
+$('#atlas-mode')?.addEventListener('change', event => { S.view = event.target.value; render(); });
+$('#atlas-kinds')?.addEventListener('click', event => { const button = event.target.closest('[data-atlas-kind]'); if (button) chooseAtlasKind(button.dataset.atlasKind); });
+document.querySelector('.atlas-zoom')?.addEventListener('click', event => {
+  const action = event.target.closest('button')?.dataset.zoom;
+  const map = orbitFailed ? null : orbitAtlas;
+  if (action === 'reset') map?.reset();
+  else if (action) map?.zoomBy(action === 'in' ? 1.25 : .8);
+});
+
+$('#btn-details')?.addEventListener('click', toggleInspector);
+$('#story-inspector-close')?.addEventListener('click', closeStoryInspector);
+
+$('#drawer-backdrop')?.addEventListener('click', () => {
+  if (document.body.dataset.filters === 'open') setFiltersOpen(false);
+  else setInspCollapsed(true);
+});
+
+const syncDrawers = () => {
+  if (!narrowFilters.matches) setFiltersOpen(false);
+  applyInspState();
+};
+narrowFilters.addEventListener?.('change', syncDrawers);
+narrowInspector.addEventListener?.('change', syncDrawers);
 
 function openCompose() {
   openModal(
@@ -3386,7 +2919,7 @@ el.inspStub.addEventListener('click', () => {
   renderInspector();
 });
 const bootParams = new URLSearchParams(location.search);
-const bootView = bootParams.get('view') ?? localStorage.getItem('mcore-view2') ?? 'galaxy';
+const bootView = bootParams.get('view') ?? 'galaxy';
 if (VIEWS.includes(bootView)) S.view = bootView;
 const bootQuery = bootParams.get('q');
 if (bootQuery) {
@@ -3410,5 +2943,7 @@ if (bootCard && cards().some((c) => c.id === bootCard)) {
   render();
 }
 setInterval(() => {
-  if (!document.hidden) load({ quiet: true });
+  if (document.hidden || chat.removing || document.querySelector('.turn-dialog')) return;
+  load({ quiet: true });
+  if (S.view === 'turns' && chat.fish) void loadFish();
 }, 20_000);

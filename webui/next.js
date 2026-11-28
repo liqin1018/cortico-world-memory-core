@@ -259,18 +259,10 @@ function flash() {
   flashTimer = setTimeout(() => document.body.classList.remove('cg-glitch'), 700);
 }
 
-async function watch() {
-  if (document.hidden) return;
-  try {
-    const rsp = await fetch('/api/snapshot', { cache: 'no-store' });
-    if (!rsp.ok) return;
-    const snap = await rsp.json();
-    const cards = Array.isArray(snap.cards) ? snap.cards : [];
-    if (prevCount !== null && cards.length > prevCount) flash();
-    prevCount = cards.length;
-  } catch {
-    // 读不到就算了，纯装饰
-  }
+function onSnapshot(event) {
+  const cards = Array.isArray(event.detail?.cards) ? event.detail.cards : [];
+  if (prevCount !== null && cards.length > prevCount) flash();
+  prevCount = cards.length;
 }
 
 /* ── 启动 ───────────────────────────────────────────── */
@@ -287,5 +279,4 @@ mountLayer();
 document.getElementById('btn-bg')?.addEventListener('click', openPanel);
 // 地址带 #bg 直接打开面板：省得每次点，也方便截图核对
 if (location.hash === '#bg') openPanel();
-watch();
-setInterval(() => void watch(), 20_000);
+window.addEventListener('mcore:snapshot', onSnapshot);

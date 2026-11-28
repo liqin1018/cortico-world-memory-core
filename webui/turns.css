@@ -1,0 +1,21 @@
+.chat-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 0 0 14px; }
+.chat-tools label, .chat-check { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; cursor: pointer; }
+.chat-tools input, .chat-check input { accent-color: var(--accent); width: 16px; height: 16px; }
+.chat-tools .btn { margin-inline-start: auto; }
+.chat-tools .btn:disabled { opacity: .55; cursor: default; }
+.chat-note { flex-basis: 100%; font-size: 12px; color: var(--ink-soft); margin: 0; }
+.chat-empty { margin: 0; padding: 3rem 1rem; text-align: center; color: var(--ink-soft); }
+.chat-line { display: grid; grid-template-columns: 28px minmax(0, 1fr); align-items: center; gap: 8px; margin: 10px 0; }
+.chat-bubble { justify-self: start; max-width: min(82%, 62ch); min-width: 0; padding: 8px 13px; border: 1px solid var(--line); background: var(--sheet-2); color: var(--ink); border-radius: 3px 12px 12px; }
+.chat-line.owner .chat-bubble { justify-self: end; border-radius: 12px 3px 12px 12px; background: color-mix(in srgb, var(--accent) 10%, var(--sheet)); }
+.chat-bubble header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-bottom: 4px; font-size: 11px; color: var(--ink-soft); }
+.chat-bubble time { font-family: var(--mono); }
+.chat-bubble p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.55; }
+.chat-line:has(input:checked) .chat-bubble { outline: 2px solid var(--accent); }
+.chat-tools :focus-visible, .chat-check input:focus-visible, .turn-dialog button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.turn-dialog { width: min(380px, 88vw); box-sizing: border-box; color: var(--ink); background: var(--sheet); border: 1px solid var(--line-strong); border-radius: 12px; padding: 22px; }
+.turn-dialog::backdrop { background: rgba(0, 0, 0, .55); }
+.turn-dialog h2 { margin: 0; font-size: 18px; }
+.turn-dialog p { line-height: 1.65; }
+.turn-dialog footer { display: flex; justify-content: end; gap: 10px; }
+@media (max-width: 600px) { .chat-check { min-height: 42px; } .chat-bubble { max-width: 93%; } }
