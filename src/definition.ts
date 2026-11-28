@@ -34,7 +34,7 @@ const EVENTS: EventDescribe[] = [
   },
   {
     type: 'mcore.context',
-    description: { zh: '当前状态一行字，随下一批投递；默认关闭，避免每轮多带 token。', en: 'One line of current state, piggybacked. Off by default.' },
+    description: { zh: '当前状态一行字，随下一批投递。桌宠互动改变心情时会带上一条，定期投递可选。', en: 'One line of current state, piggybacked when a desktop chat changes the mood or on an optional schedule.' },
     trigger: 'piggyback',
     tags: ['snapshot'],
   },

@@ -40,11 +40,12 @@ export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'mcore_update',
     description:
-      '改一条已有记忆（行首 8 位）。改正文走改口：新卡接替、旧卡留档；其余字段原地改。',
+      '改记忆。正文改口留旧版；其他字段原地改。',
     parameters: obj(
       {
         id: { type: 'string', description: '行首 8 位即可' },
         text: { type: 'string', description: '新正文；不改不传' },
+        sourceQuote: { type: 'string', description: '主人本句更正原话，逐字摘录；没有就不传' },
         kind: { type: 'string', enum: ['fact', 'self', 'episode', 'promise', 'note'] },
         weight: { type: 'number' },
         tags: { type: 'array', items: { type: 'string' } },

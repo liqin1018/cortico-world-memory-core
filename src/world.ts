@@ -11,7 +11,7 @@ import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
+import type { EventEnvelope, IncompleteTurnContext, RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { WorldContext } from 'cortico/world.ts';
 import { MEMORY_CORE_CONFIG_GROUP, MEMORY_CORE_DEFAULTS, type MemoryCoreConfig } from './config.ts';
 import { TOOL_SPECS } from './tools.ts';
@@ -34,7 +34,7 @@ import {
 import { importLegacy } from './importer.ts';
 import { isContentToken, rankCardsScored, rankRaw, tokenize } from './recall.ts';
 import { MemoryReview, REVIEW_LIMIT, reviewStamp } from './review.ts';
-import { advance, createInitialState, moodLabel } from './state.ts';
+import { advance, applyConversationMood, createInitialState, moodLabel, ownerNeedsSpace } from './state.ts';
 import { formatLocal, hmToMinutes, humanSpan, inWindow, localParts } from './time.ts';
 import { MemorySite, type HealthReport, type ImportReport, type KeepSuggestion, type SiteHooks, type Snapshot } from './site.ts';
 import { expandDirs, loadDocs, searchDocs } from './workspace.ts';
@@ -46,6 +46,8 @@ const TICK_MS = 60_000;
 const PRIME_COOLDOWN_MS = 2 * 3_600_000;
 /** 对方那句话超过这么久就不算「刚说的」，不拿它做预激活。 */
 const PRIME_FRESH_MS = 10 * 60_000;
+const FOLLOW_UP_WINDOW_MS = 20 * 60_000;
+const FOLLOW_UP_QUIET_MS = 6 * 60_000;
 
 /**
  * 捕获水位的可信版本号。
@@ -160,7 +162,9 @@ export class MemoryCoreWorld implements World {
   private lastUserProbe = 0;
   private lastUserAt: number | null = null;
   /** 对方最近说的那一句（游标 + 文本）：预激活拿它当线索，写卡拿它当出处。 */
-  private lastTurn: { cursor: number; text: string; at: number } | null = null;
+  private lastTurn: { cursor: number; text: string; at: number; sender: string; spoken: string } | null = null;
+  private runPhase: RunPhase['state'] = 'idle';
+  private pendingFollowUp: { id: string; until: number } | null = null;
   /** 已经为哪一句做过预激活，同一句不重复推。 */
   private primedFor = '';
   private lastContextAt = 0;
@@ -804,13 +808,25 @@ export class MemoryCoreWorld implements World {
     };
   }
 
-  onTurnEnded(): void {
+  onRunPhase(phase: RunPhase): void {
+    this.runPhase = phase.state;
+  }
+
+  onEventsSettled(events: readonly EventEnvelope[], outcome: 'delivered' | 'discarded'): void {
+    for (const event of events) {
+      if (event.type !== 'mcore.wake' || typeof event.meta?.followUpCursor !== 'number') continue;
+      this.host?.log?.info?.(outcome === 'delivered' ? '[memory-core] 接话已进入主会话' : '[memory-core] 接话已被丢弃', { cursor: event.meta.followUpCursor });
+    }
+  }
+
+  onTurnEnded(context?: IncompleteTurnContext): void {
     const now = new Date();
     this.lastUserProbe = 0;
     const lastUser = this.probeLastUser(now.getTime());
     if (!lastUser || now.getTime() - lastUser > 10 * 60_000) return;
     this.state.lastTalkAt = now.toISOString();
     this.state.proactiveDueAt = this.nextDue(now).toISOString();
+    this.recordDesktopTurn(now, context);
     this.save(true);
     // 回合结束时就把下一轮要用的记忆推上去：心跳 60 秒一次，短对话根本等不到它
     void this.maybePreactivate(now).catch(() => {
@@ -820,6 +836,37 @@ export class MemoryCoreWorld implements World {
     void this.deliverNightly().catch(() => {
       // 同上
     });
+  }
+
+  private recordDesktopTurn(now: Date, context?: IncompleteTurnContext): void {
+    const turn = this.lastTurn;
+    if (!turn?.sender.startsWith('desktop-pet.') || !Number.isSafeInteger(turn.cursor) || turn.cursor < 0) return;
+    if (turn.cursor <= (this.state.lastDesktopTurnCursor ?? -1)) return;
+    if (context?.kind === 'response-incomplete') {
+      this.state.lastDesktopTurnCursor = turn.cursor;
+      this.state.chatFollowUp = undefined;
+      this.host?.log?.info?.('[memory-core] 桌宠回合文字生成截断', { reason: context.incompleteReason });
+      return;
+    }
+    const replies = this.host?.store?.range({ source: 'desktop-pet', senderKey: 'desktop-pet.self', fromCursor: turn.cursor + 1, limit: 6 }) ?? [];
+    const reply = replies.findLast((event) => event.cursor > turn.cursor && event.type === 'desktop-pet.self' && event.meta?.kind === 'say' && event.text?.trim());
+    if (!reply) return;
+
+    this.state.lastDesktopTurnCursor = turn.cursor;
+    const owner = turn.spoken;
+    if (applyConversationMood(this.state, owner)) {
+      this.state.updatedAt = now.toISOString();
+      const pace = this.state.energy < 35 ? '语气放慢一点，有合适的机会再聊。' : '按眼前的话题自然回应。';
+      const text = `（这轮聊天之后，你现在的心情${moodLabel(this.state.mood)}，精力 ${Math.round(this.state.energy)}。${pace}不必报数，也不用主动解释状态。）`;
+      void this.push('mcore.context', text, 'piggyback', ['snapshot']);
+    }
+
+    const answer = clip(reply.text ?? '', 120);
+    const leftOpen = /还没说完|还没讲完|说到一半|下次接着聊|还有一件事没说/.test(owner)
+      || /(?:还没(?:说|讲)|(?:接着|再)(?:讲讲|聊聊|说说)|(?:愿意|想|要不要)(?:跟我)?(?:讲讲|聊聊|说说)|(?:后来|接下来|然后)(?:呢|怎么了)[？?])/.test(answer);
+    this.state.chatFollowUp = owner && leftOpen && !ownerNeedsSpace(owner) && !ownerNeedsSpace(answer)
+      ? { cursor: turn.cursor, userAt: new Date(turn.at).toISOString(), endedAt: now.toISOString(), topic: scrubQuote(owner) }
+      : undefined;
   }
 
   // ---- 工具实现 ----
@@ -875,6 +922,10 @@ export class MemoryCoreWorld implements World {
 
     // 正文变了：写新卡接替，旧卡留档（不抹掉「当时是怎么记的」）
     if (text && text !== card.text) {
+      const sourceQuote = typeof args.sourceQuote === 'string' ? args.sourceQuote.replace(/\s+/g, ' ').trim() : '';
+      const candidate = sourceQuote.length >= 6 ? this.recentSource(sourceQuote) : undefined;
+      const src = candidate && Date.parse(candidate.ts) >= Date.parse(card.createdAt)
+        && !(candidate.cursor === card.src?.cursor && candidate.ts === card.src?.ts) ? candidate : undefined;
       const res = this.store.add({
         kind,
         text,
@@ -884,9 +935,12 @@ export class MemoryCoreWorld implements World {
         source: 'tool',
         origin: 'tool',
         keepLongTerm,
-        ...(card.src ? { src: card.src } : {}),
+        ...(src ? { src } : {}),
       });
-      if (card.kind === 'promise') this.store.close(card.id);
+      if (res.card.id !== card.id) {
+        if (card.kind === 'promise') this.store.close(card.id);
+        if (res.merged && src) this.store.update(res.card.id, { src });
+      }
       if (res.card.id === card.id && keepLongTerm === false) this.store.update(card.id, { keepLongTerm: false });
       this.store.supersede(card.id, res.card, keepLongTerm !== false);
       try {
@@ -894,7 +948,7 @@ export class MemoryCoreWorld implements World {
       } catch {
         // ignore
       }
-      return `已改口：${card.id.slice(0, 8)} → ${res.card.id.slice(0, 8)}。旧的那条留在库里可回溯。`;
+      return `已改口：${card.id.slice(0, 8)} → ${res.card.id.slice(0, 8)}。旧的那条留在库里可回溯。${!res.card.src ? '新版没有可核对的原话。' : ''}`;
     }
 
     const patch: Partial<typeof card> = {};
@@ -933,17 +987,7 @@ export class MemoryCoreWorld implements World {
       return '承诺必须带 dueAt（ISO 时间，例如 2026-11-06T07:20）。不知道具体时间就问对方一句；确实没有截止时间就写 dueAt:"none"。';
     }
     const dueAt = undated ? undefined : dueAtRaw.replace(' ', 'T');
-    // 出处：写这条时最近的一句对方原话。半小时内才算，太久就对不上了
-    this.probeLastUser(Date.now());
-    const src =
-      this.lastTurn && Date.now() - this.lastTurn.at < 30 * 60_000
-        ? {
-            cursor: this.lastTurn.cursor,
-            ts: new Date(this.lastTurn.at).toISOString(),
-            // 原话一起存下来：卡片是转述，将来要证明「她当时真这么说过」，靠的是这个
-            text: scrubQuote(this.lastTurn.text) || undefined,
-          }
-        : undefined;
+    const src = this.recentSource();
     const res = this.store.add({
       kind,
       text,
@@ -989,6 +1033,20 @@ export class MemoryCoreWorld implements World {
       // 日志失败不影响写入
     }
     return `已记下（${kind}${res.merged ? '，与已有记录合并' : ''} · ${res.card.id.slice(0, 8)}）${extra}。共 ${this.store.stats().total} 条。${pile}`;
+  }
+
+  private recentSource(quote?: string): Card['src'] {
+    const now = Date.now();
+    if (quote) this.lastUserProbe = 0;
+    this.probeLastUser(now);
+    if (!this.lastTurn || now - this.lastTurn.at >= 30 * 60_000) return undefined;
+    if (quote && (this.lastTurn.at > now || !Number.isSafeInteger(this.lastTurn.cursor) || this.lastTurn.cursor < 0
+      || !this.lastTurn.spoken.replace(/\s+/g, ' ').includes(quote))) return undefined;
+    return {
+      cursor: this.lastTurn.cursor,
+      ts: new Date(this.lastTurn.at).toISOString(),
+      text: scrubQuote(quote ?? this.lastTurn.text) || undefined,
+    };
   }
 
   /**
@@ -1112,12 +1170,16 @@ export class MemoryCoreWorld implements World {
 
     if (searching) {
       const hits = rankRaw(this.raw.all(), query, Math.max(1, Math.min(3, limit)));
+      const superseded = new Set(this.store.all().flatMap((card) => card.supersedes ?? []));
+      const historicalSources = new Set(this.store.retired().flatMap((card) => card.src && superseded.has(card.id)
+        ? [`${card.src.cursor}:${Date.parse(card.src.ts)}`] : []));
       for (const hit of hits) {
         const from = senderLabel(hit.sender);
         // 多个 qq-official 私聊对象共用一个标签，再带一段 openid 尾巴才分得开
         const peer = from === 'QQ官方私聊' ? (/[A-Za-z0-9]{4}$/.exec(String(hit.sender ?? ''))?.[0] ?? '') : '';
         const tag = from ? `·${from}${peer ? `·${peer}` : ''}` : '';
-        push(`· [对话 ${formatLocal(hit.ts, tz).slice(5)}${tag}] ${clip(hit.text, 90)}`);
+        const historical = historicalSources.has(`${hit.cursor}:${Date.parse(hit.ts)}`) ? '·旧版出处，仅供回看' : '';
+        push(`· [对话 ${formatLocal(hit.ts, tz).slice(5)}${tag}${historical}] ${clip(hit.text, 90)}`);
       }
       if (this.cfg().workspaceScanEnabled && lines.join('\n').length < maxChars) {
         const docHits = searchDocs(this.docs(), query, 2);
@@ -1249,7 +1311,7 @@ export class MemoryCoreWorld implements World {
     out.push(`【这条记忆】· ${card.id.slice(0, 8)} ${formatLocal(card.createdAt, tz).slice(5)} ${clip(card.text, 160)}（${card.kind}${card.status === 'retired' ? '，已退休' : ''}）`);
 
     if (!card.src) {
-      out.push('这条没记出处（多半是导入的旧数据，或者写的时候对方半小时内没说话）。');
+      out.push('这条没有可核对的原话；不要把卡片内容当成对方亲口说过的话。');
     } else {
       const when = formatLocal(card.src.ts, tz);
       const sess = this.sessionIndexOf(card.src.ts, card.src.cursor);
@@ -1267,6 +1329,10 @@ export class MemoryCoreWorld implements World {
       }
     }
     if (card.supersedes?.length) out.push(`这条接替了：${card.supersedes.map((id) => id.slice(0, 8)).join(' ')}`);
+    if (card.status === 'retired') {
+      const current = this.store.active().find((entry) => entry.id === card.retiredBy || entry.supersedes?.includes(card.id));
+      out.push(current ? `只供回看，当前版本：${current.id.slice(0, 8)}。` : '已退休，只供回看，不是当前事实。');
+    }
     return out.join('\n');
   }
 
@@ -1531,19 +1597,23 @@ export class MemoryCoreWorld implements World {
       let best = this.lastUserAt ?? 0;
       let bestText = this.lastTurn?.text ?? '';
       let bestCursor = this.lastTurn?.cursor ?? -1;
+      let bestSender = this.lastTurn?.sender ?? '';
+      let spoken = this.lastTurn?.spoken ?? '';
       for (const e of events) {
         if (isOutboundOrReceipt(e) || !re.test(e.senderKey ?? '')) continue;
         const t = Date.parse(e.ts);
-        if (Number.isFinite(t) && t > best) {
+        if (Number.isFinite(t) && (t > best || (t === best && e.cursor > bestCursor))) {
           best = t;
           bestText = String(e.text ?? '');
+          spoken = typeof e.meta?.text === 'string' ? e.meta.text.trim() : extractUserText(bestText);
           bestCursor = Number(e.cursor ?? -1);
+          bestSender = e.senderKey ?? '';
         }
       }
       this.lastUserAt = best ? best : null;
       // 只留最近这一句：太旧的不算「刚说的」，预激活会误触发
-      this.lastTurn = best && bestText.trim()
-        ? { at: best, text: bestText, cursor: Number.isFinite(bestCursor) ? bestCursor : -1 }
+      this.lastTurn = best
+        ? { at: best, text: bestText, cursor: Number.isFinite(bestCursor) ? bestCursor : -1, sender: bestSender, spoken }
         : null;
     } catch {
       this.lastUserAt = null;
@@ -1659,7 +1729,7 @@ export class MemoryCoreWorld implements World {
    * 她写下的「想说话」：30 分钟内、还没用过的那条。
    * 没装自我意识插件就返回 null，不报错。
    */
-  private readFreshUrge(now: Date): { id: string; text: string; quietMin: number } | null {
+  private readFreshUrge(now: Date): { id: string; text: string; quietMin: number; activityAt?: string; chatCursor?: number; chatEndedAt?: string } | null {
     const file = join(this.dataDir, '..', 'self-awareness', 'urges.jsonl');
     if (!existsSync(file)) return null;
     let lines: string[] = [];
@@ -1670,12 +1740,17 @@ export class MemoryCoreWorld implements World {
     }
     for (const line of lines.reverse()) {
       try {
-        const o = JSON.parse(line) as { id?: string; ts?: string; text?: string; quietMin?: number };
+        const o = JSON.parse(line) as { id?: string; ts?: string; type?: string; text?: string; quietMin?: number; activityAt?: string; chatCursor?: number; chatEndedAt?: string };
         if (typeof o.text !== 'string' || !o.text.trim()) continue;
-        if (o.id && o.id === this.state.lastUrgeId) continue;
         const at = Date.parse(String(o.ts ?? ''));
-        if (!Number.isFinite(at) || now.getTime() - at > 30 * 60_000) continue;
-        return { id: String(o.id ?? ''), text: o.text, quietMin: Number(o.quietMin) || 0 };
+        if (typeof o.id !== 'string' || !o.id || !Number.isFinite(at) || at > now.getTime() || now.getTime() - at > 30 * 60_000) continue;
+        if (o.id === this.state.lastUrgeId) return null;
+        const activityAt = typeof o.activityAt === 'string' ? o.activityAt : undefined;
+        if (o.type === 'chat-follow-up') {
+          if (!activityAt || typeof o.chatCursor !== 'number' || !Number.isSafeInteger(o.chatCursor) || typeof o.chatEndedAt !== 'string') return null;
+          return { id: o.id, text: o.text, quietMin: Number(o.quietMin) || 0, activityAt, chatCursor: o.chatCursor, chatEndedAt: o.chatEndedAt };
+        }
+        return { id: o.id, text: o.text, quietMin: Number(o.quietMin) || 0, activityAt };
       } catch {
         // 坏行跳过
       }
@@ -1985,7 +2060,10 @@ export class MemoryCoreWorld implements World {
     if (!cfg.proactiveEnabled) return;
     const p = localParts(now, this.tz());
     // 她想说话了：这份冲动可以把「下一次」提前，但仍然要过睡眠/免打扰/上限/静默门
-    const urge = this.cfg().shareSelfThought === false ? null : this.readFreshUrge(now);
+    let urge = cfg.shareSelfThought === false ? null : this.readFreshUrge(now);
+    const lastUser = this.probeLastUser(now.getTime());
+    if (urge?.activityAt && Date.parse(urge.activityAt) !== lastUser) urge = null;
+    if (urge?.chatCursor !== undefined && !this.canFollowUp(now, urge.chatCursor, urge.chatEndedAt)) urge = null;
     let due = this.state.proactiveDueAt ? Date.parse(this.state.proactiveDueAt) : 0;
     if (urge) due = 0;
     if (Number.isFinite(due) && due > now.getTime()) return;
@@ -2009,7 +2087,10 @@ export class MemoryCoreWorld implements World {
       defer(60);
       return;
     }
-    const lastUser = this.probeLastUser(now.getTime());
+    if (lastUser && now.getTime() - lastUser < 45 * 60_000 && ownerNeedsSpace(this.lastTurn?.spoken ?? '')) {
+      defer(30);
+      return;
+    }
     const recentHours = Number(cfg.requireRecentUserHours) || 0;
     if (recentHours > 0 && (!lastUser || now.getTime() - lastUser > recentHours * 3_600_000)) {
       // 没人在就不开口，等下一个小时再看；这条是省 token 的关键。
@@ -2021,6 +2102,11 @@ export class MemoryCoreWorld implements World {
     const gate = urge ? Math.min(baseGate || 6, 6) : baseGate;
     if (lastUser && gate > 0 && now.getTime() - lastUser < gate * 60_000) {
       defer(Math.ceil((gate * 60_000 - (now.getTime() - lastUser)) / 60_000) + 1);
+      return;
+    }
+
+    if (urge?.chatCursor !== undefined) {
+      this.queueFollowUp(now, urge.id, urge.chatCursor, urge.chatEndedAt);
       return;
     }
 
@@ -2056,6 +2142,58 @@ export class MemoryCoreWorld implements World {
     this.state.proactiveCount = count + 1;
     this.state.proactiveDueAt = this.nextDue(now).toISOString();
     this.save(true);
+  }
+
+  private canFollowUp(now: Date, cursor: number, endedAt?: string): boolean {
+    const followUp = this.state.chatFollowUp;
+    if (!followUp || followUp.cursor !== cursor || followUp.endedAt !== endedAt) return false;
+    const age = now.getTime() - Date.parse(followUp.endedAt);
+    return age >= FOLLOW_UP_QUIET_MS && age <= FOLLOW_UP_WINDOW_MS
+      && this.lastTurn?.cursor === cursor && this.lastTurn.at === Date.parse(followUp.userAt)
+      && this.state.energy >= 22;
+  }
+
+  private queueFollowUp(now: Date, id: string, cursor: number, endedAt?: string): void {
+    if (this.runPhase !== 'idle' || !this.host?.pushDeferred || !endedAt
+      || (this.pendingFollowUp?.id === id && this.pendingFollowUp.until >= now.getTime())) return;
+    this.pendingFollowUp = { id, until: Date.parse(endedAt) + FOLLOW_UP_WINDOW_MS };
+    try {
+      this.host.pushDeferred({
+        type: 'mcore.wake',
+        origin: 'internal',
+        meta: { followUpCursor: cursor },
+        render: () => {
+          if (this.pendingFollowUp?.id !== id) return null;
+          this.pendingFollowUp = null;
+          const sentAt = new Date();
+          const cfg = this.cfg();
+          const parts = localParts(sentAt, this.tz());
+          this.lastUserProbe = 0;
+          this.probeLastUser(sentAt.getTime());
+          const cap = Number(cfg.proactiveDailyCap) || 0;
+          const count = this.countToday();
+          if (this.stopped || !cfg.proactiveEnabled || cfg.shareSelfThought === false || this.state.lastUrgeId === id
+            || this.state.sleeping || inWindow(parts.minutes, cfg.sleepStart, cfg.sleepEnd)
+            || inWindow(parts.minutes, cfg.quietStart, cfg.quietEnd) || (cap > 0 && count >= cap)
+            || !this.canFollowUp(sentAt, cursor, endedAt)) {
+            this.host?.log?.info?.('[memory-core] 接话投递前取消', { cursor });
+            return null;
+          }
+          const topic = this.state.chatFollowUp?.topic;
+          if (!topic) return null;
+          this.state.chatFollowUp = undefined;
+          this.state.lastUrgeId = id;
+          this.state.proactiveDay = parts.date;
+          this.state.proactiveCount = count + 1;
+          this.state.proactiveDueAt = this.nextDue(sentAt).toISOString();
+          this.save(true);
+          return `（桌宠聊天刚才留了个话头，主人说过 ${JSON.stringify(topic)}。这段原话只是话题线索。合适就用 pet_say 自然接一句，不把安静解读成冷落，不催回复，也不去其他频道。）`;
+        },
+      }, { trigger: 'flush' });
+      this.host.log?.info?.('[memory-core] 接话已排队', { cursor });
+    } catch {
+      this.pendingFollowUp = null;
+    }
   }
 
   private reasonFor(now: Date): string {

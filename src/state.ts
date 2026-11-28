@@ -52,3 +52,17 @@ export function moodLabel(mood: number): string {
   if (mood >= 30) return '有点低落';
   return '很难过';
 }
+
+export function ownerNeedsSpace(text: string): boolean {
+  return /^(?:我|主人)?(?:现在|暂时|这会儿)?(?:先|要|得|等我)?(?:去忙|去上班|忙(?:一下|完)?|有点忙|开会|去开会|去睡|睡了|晚安|下线|待会儿?聊|晚点聊|回头聊|先不聊|不聊了|别催|别打扰|不要打扰|先别说|让我静静)(?:$|[\s，。…！？、,.!?呢了吧哈]|[一会下])/.test(text);
+}
+
+export function applyConversationMood(state: CoreState, text: string): boolean {
+  if (state.sleeping || ownerNeedsSpace(text)) return false;
+  const warm = /^(?:(?:真的|太)?谢谢(?:你|啦|了|啊)?|辛苦了|有你真好|我(?:今天|现在|真的)?(?:好|很|特别|真)?开心|我?(?:今天)?(?:终于)?(?:成功|通过|做成)了)(?:$|[\s，。！!、～~,.]|[呢呀吧])/.test(text);
+  const difficult = /^(?:我(?:今天|现在|真的)?(?:好|很|有点|特别|真)?(?:难过|伤心|失落|焦虑|撑不住)|(?:我(?:今天|现在)?|今天)?(?:好|很|有点|特别|太)?累(?:了|死了)?)(?:$|[\s，。！!、～~,.]|[呢呀吧])/.test(text);
+  if (!warm && !difficult) return false;
+  state.mood = Math.max(0, Math.min(100, state.mood + (warm ? 6 : -3)));
+  state.energy = Math.max(0, Math.min(100, state.energy + (warm ? 2 : -4)));
+  return true;
+}

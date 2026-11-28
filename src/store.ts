@@ -87,6 +87,8 @@ export interface CoreState {
   updatedAt: string;
   createdAt: string;
   lastTalkAt?: string;
+  lastDesktopTurnCursor?: number;
+  chatFollowUp?: { cursor: number; userAt: string; endedAt: string; topic: string };
   proactiveDueAt?: string;
   proactiveDay?: string;
   proactiveCount?: number;

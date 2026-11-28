@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MemoryCoreWorld } from '../src/world.ts';
 import { MEMORY_CORE_DEFAULTS } from '../src/config.ts';
-import type { CardStore } from '../src/store.ts';
+import type { CardStore, RawLog } from '../src/store.ts';
 
 let bad = 0;
 let total = 0;
@@ -27,22 +27,27 @@ const world = new MemoryCoreWorld({
   dataDir: root, timezone: 'Asia/Shanghai', botDir: root,
 } as never);
 const logs: Array<{ msg: string; meta?: Record<string, unknown> }> = [];
+let sourceEvent = {
+  cursor: 10, ts: new Date().toISOString(), origin: 'external', senderKey: 'private:123',
+  text: '请记住我喜欢乌龙茶。',
+};
 await world.start({
   log: {
     info: (msg: string, meta?: Record<string, unknown>) => logs.push({ msg, meta }),
     warn: () => {},
     error: () => {},
   },
-  store: { range: () => [] },
+  store: { range: () => sourceEvent ? [sourceEvent] : [] },
 } as never);
 
 const tools = world.tools();
 const call = async (name: string, args: Record<string, unknown>) =>
   String(await tools.find((t) => t.name === name)!.handler(args));
-const store = (world as unknown as { store: CardStore }).store;
+const { store, raw } = world as unknown as { store: CardStore; raw: RawLog };
 
-const wrote = await call('mcore_write', { kind: 'fact', text: '主人让我叫他月，我们是私聊一对一的搭子。', weight: 0.5 });
-const first = store.all()[0] as { id: string; text: string; weight: number; status: string };
+const wrote = await call('mcore_write', { kind: 'fact', text: '主人喜欢喝乌龙茶。', weight: 0.5 });
+const first = store.all()[0]!;
+raw.add([{ cursor: sourceEvent.cursor, ts: sourceEvent.ts, sender: sourceEvent.senderKey, text: sourceEvent.text }]);
 ok(/· [0-9a-f]{8}）/.test(wrote), '01) 写入回执带 8 位编号');
 ok(logs.some((l) => l.msg.includes('写入') && l.meta?.id === first.id.slice(0, 8)), '02) 写入成功会记日志');
 
@@ -51,16 +56,33 @@ const weighted = store.find(first.id) as { weight: number };
 ok(weighted.weight === 0.9, '03) 只改权重 → 原地生效');
 ok(logs.some((l) => l.msg.includes('改') && l.meta?.id === first.id.slice(0, 8)), '04) 元数据修改会记日志');
 
-await call('mcore_update', { id: first.id.slice(0, 8), text: '主人让我喊他月，我们是私聊一对一的搭子，别叫错。' });
-const all = store.all() as Array<{ id: string; text: string; status: string; retiredBy?: string; supersedes?: string[] }>;
-const old = store.find(first.id) as { status: string; retiredBy?: string };
-const fresh = all.find((c) => c.status === 'active' && c.text.includes('别叫错'));
+sourceEvent = {
+  cursor: 11, ts: new Date().toISOString(), origin: 'external', senderKey: 'private:123',
+  text: '更正一下，我不喜欢乌龙茶，喜欢普洱。',
+};
+await call('mcore_update', { id: first.id.slice(0, 8), text: '主人喜欢喝普洱，不喜欢乌龙茶。', sourceQuote: sourceEvent.text });
+const old = store.find(first.id)!;
+const fresh = store.active().find((card) => card.text.includes('不喜欢乌龙茶'))!;
 ok(Boolean(fresh) && old.status === 'retired' && old.retiredBy === fresh?.id, '05) 改正文 → 新卡接替，旧卡留档');
 ok(logs.some((l) => l.msg.includes('改口') && l.meta?.from === first.id.slice(0, 8)), '06) 改口会记日志');
 ok(Boolean(fresh?.supersedes?.includes(first.id)), '07) 新卡记下了它接替谁');
+ok(old.src?.text === '请记住我喜欢乌龙茶。' && fresh?.src?.cursor === 11
+  && fresh.src?.text === sourceEvent.text, '07a) 更正版本挂新原话，旧版本保留原证据');
+const historical = await call('mcore_recall', { id: first.id });
+ok(historical.includes('只供回看，当前版本：') && historical.includes(fresh.id.slice(0, 8)), '07b) 查旧版出处时标出当前版本');
+const normalRecall = await call('mcore_recall', { query: '乌龙茶' });
+ok(!normalRecall.includes(first.id.slice(0, 8)) && normalRecall.includes(fresh.id.slice(0, 8)), '07c) 常规召回只返回在用版本');
+ok(normalRecall.includes('旧版出处，仅供回看'), '07d) 搜到被更正的原话时标出历史用途');
 
 const blocked = await call('mcore_update', { id: first.id.slice(0, 8), text: '再改一次' });
 ok(blocked.includes('已经退休'), '08) 已退休的旧卡不能再改');
+
+await call('mcore_update', { id: fresh.id, text: '主人平时喝熟普洱。', sourceQuote: sourceEvent.text });
+const noNewSource = store.active().find((card) => card.text === '主人平时喝熟普洱。')!;
+ok(!noNewSource.src, '08a) 同一句旧出处不能给下一次更正作证');
+await call('mcore_update', { id: noNewSource.id, text: '主人平时喝生普洱。', sourceQuote: '我只喝生普洱。' });
+const mismatched = store.active().find((card) => card.text === '主人平时喝生普洱。')!;
+ok(!mismatched.src && (await call('mcore_recall', { id: mismatched.id })).includes('没有可核对的原话'), '08b) 无法核实的摘录不入库，也不当作原话');
 
 await call('mcore_write', { kind: 'promise', text: '明早七点二十叫她起床。', dueAt: '2026-11-22T07:20' });
 const prom = (store.all() as Array<{ id: string; kind: string; remindCount?: number }>).find((c) => c.kind === 'promise')!;
