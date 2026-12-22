@@ -1108,6 +1108,30 @@ export class MemoryCoreWorld implements World {
     }
   }
 
+  private recallCards(cards: Card[]) {
+    const file = join(this.dataDir, '..', 'self-awareness', 'growth-edits.json');
+    const edits = readJson<unknown>(file, []);
+    const byCard = new Map<string, { cardText: string; text: string }>();
+    if (Array.isArray(edits)) {
+      for (const edit of edits) {
+        if (typeof edit?.cardId !== 'string' || !edit.cardId || typeof edit.cardText !== 'string'
+          || typeof edit.text !== 'string' || !edit.text.trim() || edit.text.length > 300) continue;
+        byCard.set(edit.cardId, edit);
+      }
+    }
+    const corrected = new Set<string>();
+    if (byCard.size) {
+      cards = cards.map((card) => {
+        const edit = byCard.get(card.id);
+        if (!edit || card.status === 'retired' || card.text !== edit.cardText) return card;
+        corrected.add(card.id);
+        return { ...card, text: edit.text, src: undefined };
+      });
+    }
+    // 成长档案独立更新，卡片库的版本号无法标识更正后的分词索引。
+    return { cards, corrected, cacheKey: corrected.size ? undefined : String(this.store.revision) };
+  }
+
   private handleRecall(args: Record<string, unknown>): string {
     if (!this.cfg().memoryEnabled) return '记忆已关闭（设置页里可以打开）。';
     const idArg = str(args.id, 60);
@@ -1127,7 +1151,7 @@ export class MemoryCoreWorld implements World {
     };
 
     if (mode === 'open') {
-      const open = this.store.openPromises(limit);
+      const open = this.recallCards(this.store.openPromises(limit)).cards;
       if (open.length) {
         lines.push('【没做完的承诺】');
         for (const c of open) {
@@ -1156,14 +1180,15 @@ export class MemoryCoreWorld implements World {
       return out.join('\n').slice(0, maxChars + 40);
     }
 
-    const ranked = rankCardsScored(searching ? this.store.active() : this.store.recallable(), {
+    const pool = this.recallCards(searching ? this.store.active() : this.store.recallable());
+    const ranked = rankCardsScored(pool.cards, {
       query: searching ? query : undefined,
       kind: str(args.kind, 20) || undefined,
       days: num(args.days, 0, 0, 3650) || undefined,
       limit,
       useAging: this.cfg().recallUseAging !== false,
       synonyms: this.cfg().synonyms,
-      cacheKey: String(this.store.revision),
+      cacheKey: pool.cacheKey,
     });
     const cards = ranked.map((x) => x.card);
     const strongIds = new Set(ranked.filter((x) => x.tier === 'strong').map((x) => x.card.id));
@@ -1171,7 +1196,8 @@ export class MemoryCoreWorld implements World {
     if (searching) {
       const hits = rankRaw(this.raw.all(), query, Math.max(1, Math.min(3, limit)));
       const superseded = new Set(this.store.all().flatMap((card) => card.supersedes ?? []));
-      const historicalSources = new Set(this.store.retired().flatMap((card) => card.src && superseded.has(card.id)
+      const historicalSources = new Set(this.store.all().flatMap((card) => card.src
+        && (pool.corrected.has(card.id) || (card.status === 'retired' && superseded.has(card.id)))
         ? [`${card.src.cursor}:${Date.parse(card.src.ts)}`] : []));
       for (const hit of hits) {
         const from = senderLabel(hit.sender);
@@ -1203,7 +1229,7 @@ export class MemoryCoreWorld implements World {
       const hit = searching ? hitMap.get(card.id) ?? [] : [];
       const why = hit.length ? ` 〔${hit.join('+')}〕` : '';
       // 行首这 8 位就是 id：改口/作废时要用它传给 mcore_write 的 closes
-      const summary = card.summaryOf?.length ? '〔提炼〕' : '';
+      const summary = pool.corrected.has(card.id) ? '〔成长档案更正〕' : card.summaryOf?.length ? '〔提炼〕' : '';
       return `· ${card.id.slice(0, 8)} ${cold}${formatLocal(card.createdAt, tz).slice(5)} ${summary}${clip(card.text, 110)}${tag}${mark}${why}`;
     };
 
@@ -1308,11 +1334,14 @@ export class MemoryCoreWorld implements World {
     const card = this.findCard(prefix);
     if (!card) return '没找到这条记忆（id 是召回结果里行首的 8 位）。';
     const out: string[] = [];
-    out.push(`【这条记忆】· ${card.id.slice(0, 8)} ${formatLocal(card.createdAt, tz).slice(5)} ${clip(card.text, 160)}（${card.kind}${card.status === 'retired' ? '，已退休' : ''}）`);
+    const pool = this.recallCards([card]);
+    const label = pool.corrected.size ? '成长档案更正' : '这条记忆';
+    out.push(`【${label}】· ${card.id.slice(0, 8)} ${formatLocal(card.createdAt, tz).slice(5)} ${clip(pool.cards[0].text, 160)}（${card.kind}${card.status === 'retired' ? '，已退休' : ''}）`);
 
     if (!card.src) {
       out.push('这条没有可核对的原话；不要把卡片内容当成对方亲口说过的话。');
     } else {
+      if (pool.corrected.size) out.push('以下为更正前的出处，仅供回看。');
       const when = formatLocal(card.src.ts, tz);
       const sess = this.sessionIndexOf(card.src.ts, card.src.cursor);
       const head = `写它的时候：${when}${sess ? ` · 当天第 ${sess} 段对话` : ''}`;
@@ -1679,7 +1708,8 @@ export class MemoryCoreWorld implements World {
 
     // 软加权，不硬过滤：库里大头是 episode，砍掉就没什么可推的了
     const kindBias: Record<string, number> = { fact: 1.25, promise: 1.3, self: 1.15, note: 0.9, episode: 0.8 };
-    const picked = rankCardsScored(this.store.recallable(), {
+    const pool = this.recallCards(this.store.recallable());
+    const picked = rankCardsScored(pool.cards, {
       // 太长的消息会把线索稀释掉，只取开头一段当查询
       query: turn.text.slice(0, 200),
       limit: 12,
@@ -1687,7 +1717,7 @@ export class MemoryCoreWorld implements World {
       requireHit: true,
       minBigrams: 1,
       synonyms: cfg.synonyms,
-      cacheKey: String(this.store.revision),
+      cacheKey: pool.cacheKey,
     })
       .map((x) => ({ card: x.card, adj: x.score * (kindBias[x.card.kind] ?? 1) }))
       .sort((a, b) => b.adj - a.adj)
