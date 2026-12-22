@@ -52,7 +52,8 @@ function boot(over: Record<string, unknown>, lastUserAgoMin: number) {
     botDir: root,
   } as never);
   const pushes: Push[] = [];
-  const fixed = Date.now();
+  // 假消息必须落在场景日期上；用真实时钟会在 2026-11-21 之后变成未来时间，静默判断就失效。
+  const fixed = Date.parse('2026-11-21T14:00:00+08:00');
   const host = {
     log: { info: () => {}, warn: () => {}, error: () => {} },
     store: {
