@@ -47,6 +47,8 @@ export interface Card {
    */
   /** 写这条时，对方最近说的那句原话（截断 80 字，已脱敏）。有它才追得回证据。 */
   src?: { cursor: number; ts: string; text?: string };
+  /** 主人明说或明确发生 / 自己推测。旧卡没有标注。 */
+  basis?: 'said' | 'inferred';
   /** 被「主动想起」过几次（每轮预激活），和 uses（工具召回）分开记。 */
   primedCount?: number;
   lastPrimedAt?: string;
@@ -57,6 +59,10 @@ export interface Card {
   coldAt?: string;
   keepLongTerm?: boolean;
   summaryOf?: string[];
+}
+
+export function isCardBasis(value: unknown): value is NonNullable<Card['basis']> {
+  return value === 'said' || value === 'inferred';
 }
 
 export function lastMemoryTouch(card: Card): number {
@@ -99,6 +105,7 @@ export interface CoreState {
   lastChillDay?: string;
   /** 自我意识插件写过的那条想法，已经推给主模型了——别每轮都推同一条。 */
   lastSelfThoughtId?: string;
+  primedChanges?: Record<string, string>;
   /** 自我意识写下的「想说话」已经用来开过口了，别重复。 */
   lastUrgeId?: string;
   /** 任意一条承诺的最近提醒时间：用来控制两条之间的最小间隔。 */
@@ -372,6 +379,7 @@ export class CardStore {
     scope?: string;
     keepLongTerm?: boolean;
     summaryOf?: string[];
+    basis?: Card['basis'];
     /** 写这条时，对方最近说的那句原话（截断 80 字，已脱敏）。有它才追得回证据。 */
   src?: { cursor: number; ts: string; text?: string };
   }): { card: Card; merged: boolean } {
@@ -386,6 +394,10 @@ export class CardStore {
       if (near) {
         if (input.summaryOf) return { card: near, merged: true };
         near.weight = Math.max(near.weight, clamp01(Number(input.weight ?? near.weight)));
+        if (input.basis === 'said' && near.basis !== 'said') {
+          near.basis = 'said';
+          if (input.src) near.src = input.src;
+        }
         if (input.keepLongTerm === true) {
           near.keepLongTerm = true;
           delete near.coldAt;
@@ -414,6 +426,7 @@ export class CardStore {
       ...(input.dueAt ? { dueAt: input.dueAt } : {}),
       ...(kind === 'promise' ? { done: false } : {}),
       ...(input.src ? { src: input.src } : {}),
+      ...(input.basis ? { basis: input.basis } : {}),
       ...(input.keepLongTerm === true ? { keepLongTerm: true } : {}),
       ...(input.summaryOf ? { summaryOf: [...input.summaryOf] } : {}),
     };
@@ -524,6 +537,7 @@ export class CardStore {
       if (!drop || drop.status === 'retired') continue;
       kept.tags = [...new Set([...kept.tags, ...drop.tags])].slice(0, 8);
       kept.weight = Math.max(kept.weight, drop.weight);
+      if (drop.basis === 'said') kept.basis = 'said';
       if (drop.keepLongTerm === true) {
         kept.keepLongTerm = true;
         delete kept.coldAt;
@@ -776,6 +790,7 @@ export class CardStore {
         retiredBy: typeof c.retiredBy === 'string' ? c.retiredBy : undefined,
         supersedes: Array.isArray(c.supersedes) ? (c.supersedes as unknown[]).map((x) => String(x)).slice(0, 20) : undefined,
         scope: typeof c.scope === 'string' && c.scope ? c.scope.slice(0, 20) : 'import',
+        ...(isCardBasis(c.basis) ? { basis: c.basis } : {}),
         src:
           c.src && typeof c.src === 'object' && Number.isFinite(Number((c.src as { cursor?: unknown }).cursor))
             && typeof (c.src as { ts?: unknown }).ts === 'string'

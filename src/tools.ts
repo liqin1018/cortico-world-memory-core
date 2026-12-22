@@ -13,20 +13,26 @@ const obj = (properties: Record<string, unknown>, required: string[]): Record<st
   required,
 });
 
+const basis = {
+  type: 'string',
+  enum: ['said', 'inferred'],
+  description: '主人明说或确实发生填 said，自己猜的填 inferred，拿不准按 inferred',
+};
+
 export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'mcore_write',
     description:
-      '写记忆。fact=对方事实，self=自己或关系，episode=亲身经历，promise=承诺须带 dueAt，note=临时或技术操作。'
-      + '对方要求记住时必调；一条一事，只在对方问起时给编号。',
+      '写记忆。fact 对方事实/self 自己/episode 经历/promise 须带 dueAt/note 临时。'
+      + '要求记住时必调，一条一事 40-80 字，问起才给编号。漏填 basis 按推测。',
     parameters: obj(
       {
         kind: {
           type: 'string',
           enum: ['fact', 'self', 'episode', 'promise', 'note'],
-          description: '记忆类型',
         },
-        text: { type: 'string', description: '内容，40-80 字' },
+        text: { type: 'string' },
+        basis,
         weight: { type: 'number', description: '0-1，0.3 琐事 / 0.8 重要' },
         tags: { type: 'array', items: { type: 'string' } },
         dueAt: { type: 'string', description: 'promise 用：ISO 或 YYYY-MM-DD HH:MM；没有截止时间写 none' },
@@ -40,17 +46,18 @@ export const TOOL_SPECS: ToolSpec[] = [
   {
     name: 'mcore_update',
     description:
-      '改记忆。正文改口留旧版；其他字段原地改。',
+      '改记忆。id 取行首 8 位；改正文留旧版，没核对原话就按推测，其余原地改。',
     parameters: obj(
       {
-        id: { type: 'string', description: '行首 8 位即可' },
-        text: { type: 'string', description: '新正文；不改不传' },
-        sourceQuote: { type: 'string', description: '主人本句更正原话，逐字摘录；没有就不传' },
+        id: { type: 'string' },
+        text: { type: 'string' },
+        basis: { type: 'string', enum: ['said', 'inferred'] },
+        sourceQuote: { type: 'string', description: '逐字摘录主人本句确认或更正原话' },
         kind: { type: 'string', enum: ['fact', 'self', 'episode', 'promise', 'note'] },
         weight: { type: 'number' },
         tags: { type: 'array', items: { type: 'string' } },
         dueAt: { type: 'string', description: 'promise 用；none 清空' },
-        done: { type: 'boolean', description: '做完' },
+        done: { type: 'boolean' },
         keepLongTerm: { type: 'boolean', description: '按对方要求开关长期保留' },
       },
       ['id'],
@@ -65,7 +72,7 @@ export const TOOL_SPECS: ToolSpec[] = [
     parameters: obj(
       {
         query: { type: 'string', description: '关键词就够' },
-        id: { type: 'string', description: '看某条记忆的出处（传行首 8 位），会给出当时的原话和前后文' },
+        id: { type: 'string', description: '看某条出处：行首 8 位，给原话和前后文' },
         kind: { type: 'string', enum: ['fact', 'self', 'episode', 'promise', 'note'], description: '只看某一类' },
         mode: { type: 'string', enum: ['search', 'recent', 'open', 'archive', 'voice'], description: '默认 search；voice = 给几句对方原话听语气' },
         days: { type: 'integer', description: '只看最近这么多天' },
@@ -77,7 +84,7 @@ export const TOOL_SPECS: ToolSpec[] = [
   },
   {
     name: 'mcore_state',
-    description: '你自己的状态：精力、心情、在做什么、在哪、睡没睡。这是你自己的，不要念成清单给对方听。',
+    description: '你的状态：精力、心情、在做什么、在哪、睡没睡。别念成清单给对方听。',
     parameters: obj(
       {
         action: { type: 'string', enum: ['get', 'update', 'rest'], description: 'get 读 / update 改 / rest 睡' },

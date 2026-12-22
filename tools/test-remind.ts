@@ -102,6 +102,20 @@ const T = (iso: string) => new Date(`2026-11-21T${iso}:00+08:00`);
 }
 
 {
+  const { world, pushes, host } = boot({}, 10);
+  await world.start(host as never);
+  const text = '下午陪她去散步';
+  const write = world.tools().find((tool) => tool.name === 'mcore_write')!;
+  await write.handler({ kind: 'promise', text, basis: 'inferred', dueAt: T('13:00').toISOString() });
+  const internals = world as unknown as { lastUserProbe: number; maybeRemind(now: Date): Promise<void>; reasonFor(now: Date): string };
+  internals.lastUserProbe = 0;
+  await internals.maybeRemind(T('14:00'));
+  const marked = text + '（这是我的推测，主人没确认过）';
+  ok(pushes[0]?.text.includes(marked) && internals.reasonFor(T('14:00')).includes(marked), '05a) 到期提醒和主动开口都保留推测标记');
+  await world.stop();
+}
+
+{
   const { world, pushes, host } = boot({ remindWindowStart: '20:00', remindWindowEnd: '23:00' }, 10);
   await world.start(host as never);
   await addPromise(world, '下午三点交房租', '2026-11-21T13:00:00+08:00');

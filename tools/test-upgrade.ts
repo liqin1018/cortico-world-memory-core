@@ -38,12 +38,14 @@ const ok = (cond: boolean, msg: string) => {
 {
   const dir = mkdtempSync(join(tmpdir(), 'mcore-bak-'));
   const store = new CardStore(dir);
-  store.add({ kind: 'fact', text: '写入第一条' });
+  store.add({ kind: 'fact', text: '写入第一条', basis: 'inferred' });
   store.save(true);
   store.add({ kind: 'fact', text: '写入第二条触发备份' });
   store.save(true);
   const backups = readdirSync(join(dir, 'backups')).filter((f) => /^cards-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f));
   ok(backups.length === 1, `2) 当天生成 1 份备份（实际 ${backups.length}）`);
+  const saved = JSON.parse(readFileSync(join(dir, 'backups', backups[0]), 'utf8').trim());
+  ok(saved.basis === 'inferred', '2) 每日备份保留推测标记');
   for (let i = 1; i <= 9; i += 1) {
     writeFileSync(join(dir, 'backups', `cards-2026-01-${String(i).padStart(2, '0')}.jsonl`), '{}\n', 'utf8');
   }
@@ -69,9 +71,22 @@ const ok = (cond: boolean, msg: string) => {
   ok(store.find(first.id)?.text === '她是西安人，不吃香菜。', '3) 同 id 的旧卡没有被覆盖');
   const cat = store.active().find((c) => c.text.includes('年糕'));
   ok(cat?.weight === 0.7 && cat?.source === 'import:backup', '3) 导入的卡保留权重并标记来源');
+  ok(cat?.basis === undefined, '3) 普通导入不补来源判断');
   const fromTool = store.importCards([{ kind: 'fact', text: '撤销删除之后来源不该变成 import:backup', source: 'tool' }]);
   const kept = store.active().find((c) => c.text.includes('撤销删除之后来源不该变'));
   ok(fromTool.added === 1 && kept?.source === 'tool', '3) 恢复时保留原本的来源');
+
+  const guess = store.add({ kind: 'fact', text: '她喜欢奶油味的冰淇淋', basis: 'inferred' }).card;
+  const repeated = store.add({ kind: 'fact', text: guess.text, basis: 'inferred' });
+  ok(repeated.merged && repeated.card.basis === 'inferred', '3) 重复推测仍是推测');
+  const confirmed = store.add({ kind: 'fact', text: guess.text, basis: 'said' });
+  ok(confirmed.merged && confirmed.card.basis === 'said', '3) 同文合并有明说就升级');
+  store.add({ kind: 'fact', text: guess.text, basis: 'inferred', weight: 0.9 });
+  ok(guess.basis === 'said' && guess.weight === 0.9, '3) 同文推测不覆盖明说，合并仍取最大权重');
+  const target = store.add({ kind: 'fact', text: '她爱吃奶油冰淇淋', basis: 'inferred' }).card;
+  const another = store.add({ kind: 'fact', text: '她喜欢奶油冰激凌', basis: 'inferred' }).card;
+  store.merge(target.id, [guess.id, another.id]);
+  ok(target.basis === 'said' && target.weight === 0.9, '3) 手动合并吸收明说，后续推测不能降级');
 }
 
 /* 4) 承诺：到期判定与可选的周期提醒 */
@@ -239,7 +254,7 @@ const ok = (cond: boolean, msg: string) => {
   internals.lastUserProbe = 0;
   internals.probeLastUser(Date.now());
 
-  const w = String(await write.handler({ kind: 'fact', text: '她不吃香菜，点外卖别放香菜', weight: 0.7 }));
+  const w = String(await write.handler({ kind: 'fact', text: '她不吃香菜，点外卖别放香菜', weight: 0.7, basis: 'said' }));
   ok(w.includes('已记下'), '10) 写卡成功');
 
   const card = (world as unknown as { store: CardStore }).store.active().find((c) => c.text.includes('香菜'));
@@ -275,6 +290,13 @@ const ok = (cond: boolean, msg: string) => {
   pushed.length = 0;
   await internals.maybePreactivate(new Date());
   ok(pushed.length === 0, '10) 两小时内不重复推同一张卡');
+
+  const guess = '她可能喜欢香菜拌面';
+  await write.handler({ kind: 'fact', text: guess, basis: 'inferred' });
+  const marked = guess + '（这是我的推测，主人没确认过）';
+  const result = String(await recall.handler({ query: '香菜拌面' }));
+  await internals.maybePreactivate(new Date());
+  ok(result.includes(marked) && String(pushed[0]?.text).includes(marked), '10) 有出处的显式推测在工具和预激活中标记一致');
 
   await world.stop();
 }
@@ -381,7 +403,7 @@ const ok = (cond: boolean, msg: string) => {
   await world.start({ log: { info: () => {}, warn: () => {}, error: () => {} }, store: { range: () => [] } } as never);
   const write = world.tools().find((t) => t.name === 'mcore_write')!;
   const recall = world.tools().find((t) => t.name === 'mcore_recall')!;
-  await write.handler({ kind: 'fact', text: '很久以前的一条无关记忆，说要去修自行车', weight: 0.4 });
+  await write.handler({ kind: 'fact', text: '很久以前的一条无关记忆，说要去修自行车', weight: 0.4, basis: 'said' });
   const store = (world as unknown as { store: CardStore }).store;
   const id = store.active()[0].id;
   store.chill([id]);
@@ -505,12 +527,17 @@ const ok = (cond: boolean, msg: string) => {
   const write = TOOL_SPECS.find((t) => t.name === 'mcore_write')!;
   const required = (write.parameters as { required?: string[] }).required ?? [];
   ok(required.includes('kind') && required.includes('text'), '16) 写入的必填项没丢');
+  for (const tool of TOOL_SPECS.filter((t) => t.name === 'mcore_write' || t.name === 'mcore_update')) {
+    const schema = tool.parameters as { required: string[]; properties: { basis?: { enum: string[] } } };
+    ok(!schema.required.includes('basis') && schema.properties.basis?.enum.join() === 'said,inferred', `16) ${tool.name} 可选 basis`);
+  }
 
   // 常驻成本守门：改 schema 时别不知不觉又胖回去
   const schemaChars = TOOL_SPECS.reduce((n, t) => n + JSON.stringify(t).length, 0);
   // 统一换行再数：Windows 检出是 CRLF，会多算一倍换行
   const promptChars = readFileSync(join(root, 'ENV_PROMPT.md'), 'utf8').replace(/\r\n/g, '\n').trim().length;
-  ok(schemaChars <= 3150, `16) schema ≤ 3150 字符（现在 ${schemaChars}）`);
+  // basis 的说明值这份钱，上限从 3150 抬到 3200；再涨就该挤掉别的废话
+  ok(schemaChars <= 3200, `16) schema ≤ 3200 字符（现在 ${schemaChars}）`);
   ok(promptChars <= 520, `16) 提示词 ≤ 520 字（现在 ${promptChars}）`);
 }
 
@@ -527,8 +554,8 @@ const ok = (cond: boolean, msg: string) => {
   const write = world.tools().find((t) => t.name === 'mcore_write')!;
   const recall = world.tools().find((t) => t.name === 'mcore_recall')!;
 
-  await write.handler({ kind: 'fact', text: '她不吃香菜，点外卖千万别放香菜', weight: 0.7 });
-  await write.handler({ kind: 'note', text: '完全无关的一条高权重记忆', weight: 1 });
+  await write.handler({ kind: 'fact', text: '她不吃香菜，点外卖千万别放香菜', weight: 0.7, basis: 'said' });
+  await write.handler({ kind: 'note', text: '完全无关的一条高权重记忆', weight: 1, basis: 'said' });
 
   const out = String(await recall.handler({ mode: 'search', query: '香菜' }));
   const iStrong = out.indexOf('【对得上】');
@@ -836,6 +863,100 @@ const ok = (cond: boolean, msg: string) => {
   await world.stop();
 }
 
+{
+  const dataDir = mkdtempSync(join(tmpdir(), 'mcore-change-'));
+  const dir = join(dataDir, 'self-awareness');
+  const now = new Date('2026-11-24T11:00:00Z');
+  const before = { id: 'early', ts: '2026-11-21T18:00:00Z', text: '他加班时，我想多发几句陪陪他。' };
+  const after = { id: 'later', ts: '2026-11-23T10:00:00Z', text: '他加班时说消息太多会分心。我改主意了，等他忙完再聊。' };
+  const change = { beforeId: before.id, afterId: after.id, whyQuote: '消息太多会分心' };
+  const entry = { topic: '加 班', text: '整理摘要', sources: [before.id, after.id], change };
+  const review = (item: unknown) => ({ id: 'r1', ts: '2026-11-24T02:00:00Z', review: { through: { ts: after.ts, id: after.id }, entries: [item] } });
+  const write = (file: string, ...rows: unknown[]) => writeFileSync(join(dir, file), rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  const topicId = createHash('sha256').update(JSON.stringify(['topic', '加班'])).digest('hex');
+  const cfg = { ...MEMORY_CORE_DEFAULTS, enabled: true, siteEnabled: false, memoryEnabled: true };
+  const world = new MemoryCoreWorld({ cfg, dataDir, timezone: 'Asia/Shanghai', botDir: dataDir } as never);
+  const internals = world as unknown as {
+    lastTurn: { at: number; text: string; cursor: number };
+    state: { lastSelfThoughtId?: string };
+    store: CardStore;
+    maybePreactivate(now: Date): Promise<void>;
+  };
+  const pushed: string[] = [];
+  let accepted = true;
+  await world.start({
+    log: { info: () => {}, warn: () => {}, error: () => {} }, store: { range: () => [] },
+    pushEvent: async (event: { type: string; text: string }, options: { trigger: string }) => {
+      if (event.type === 'mcore.prime' && options.trigger === 'piggyback') pushed.push(event.text);
+      return accepted;
+    },
+  } as never);
+  let cursor = 0;
+  const prime = async (text = '今晚又要加班') => {
+    pushed.length = 0;
+    internals.lastTurn = { at: now.getTime(), text, cursor: ++cursor };
+    await internals.maybePreactivate(now);
+    return pushed.join('\n');
+  };
+  internals.store.add({ kind: 'episode', text: '上次去了海边露营' });
+  ok((await prime('还记得海边露营吗')).includes('海边露营'), '26) 没有自我意识仍能预激活普通卡片');
+  mkdirSync(dir);
+  write('thoughts.jsonl', before, after);
+  write('reflections.jsonl', review({ ...entry, change: undefined }));
+  ok(!await prime(), '26) 旧格式的整理不推断转变');
+  write('reflections.jsonl', review(entry));
+  ok(!await prime('今晚又要逛街') && !await prime('消息太多怎么办'), '26) 只碰到时间或原因词不算话题命中');
+  cfg.shareSelfThought = false;
+  ok(!await prime(), '26) 分享关闭不带转变');
+  cfg.shareSelfThought = true;
+  cfg.preactivateLines = 0;
+  ok(!await prime(), '26) 预激活关闭不带转变');
+  cfg.preactivateLines = 2;
+  for (const text of [null, '已经更正']) {
+    write('growth-edits.json', [{ id: topicId, version: '旧版本', text }]);
+    ok(!await prime(), `26) 按规范化话题档案 ID 排除${text ?? '已隐藏'}的整理`);
+  }
+  writeFileSync(join(dir, 'growth-edits.json'), '{');
+  ok(!await prime(), '26) 更正文件损坏时不冒险使用旧结论');
+  write('growth-edits.json', []);
+  write('thoughts.jsonl', after);
+  ok(!await prime(), '26) 来源已删不带转变');
+  write('thoughts.jsonl', before, after, before);
+  ok(!await prime(), '26) 来源 ID 不唯一不带转变');
+  write('thoughts.jsonl', before, { ...after, text: '他加班时到底想不想聊天，我不确定。' });
+  ok(!await prime(), '26) 仅有矛盾的原文不带转变');
+  write('thoughts.jsonl', before, { ...after, text: '他加班时，我改了主意吗？' });
+  ok(!await prime(), '26) 重查原文时排除反问');
+  write('thoughts.jsonl', before, after);
+  write('reflections.jsonl', review(entry), review({ topic: '加班', sources: [after.id], text: '现在又拿不准了。' }));
+  ok(!await prime(), '26) 同话题后续整理推翻旧结论，不往前捞');
+  write('reflections.jsonl', review({ ...entry, sources: [after.id] }));
+  ok(!await prime(), '26) 不能越过本条来源拼接前后想法');
+  writeFileSync(join(dir, 'reflections.jsonl'), '{');
+  internals.store.add({ kind: 'episode', text: '加班回家坐地铁' });
+  ok((await prime()).includes('坐地铁'), '26) 整理文件损坏仍预激活普通卡片');
+  accepted = false;
+  for (const whyQuote of [undefined, '伪造原因']) {
+    write('reflections.jsonl', review({ ...entry, change: { ...change, whyQuote } }));
+    const text = await prime();
+    ok(text.includes(before.text) && text.includes(after.text) && !/原因|伪造/.test(text),
+      `26) ${whyQuote ?? '缺少原因'}时只给前后想法`);
+  }
+  accepted = true;
+  write('reflections.jsonl', review(entry));
+  const fresh = { id: 'fresh', ts: '2026-11-24T10:55:00Z', text: '刚才在想晚饭' };
+  write('thoughts.jsonl', before, after, fresh);
+  const [text] = await Promise.all([prime(), internals.maybePreactivate(now)]);
+  ok(pushed.length === 1, '26) 同一轮并发预激活只投递一次转变');
+  ok(text.includes('2026-11-22') && text.includes('2026-11-23') && !text.includes('2026-11-24')
+    && text.includes(before.text) && text.indexOf(after.text) > text.indexOf(before.text) && text.includes('原因：消息太多会分心')
+    && text.includes('主人未确认') && !text.includes(entry.text), '26) 投递失败后可重试，按想法本地日期给出前后和原文原因');
+  ok(!text.includes(fresh.text) && !internals.state.lastSelfThoughtId, '26) 转变与普通想法只占一个位置，互不冒用 ID');
+  ok((await prime('今天晚饭吃什么')).includes(fresh.text) && internals.state.lastSelfThoughtId === fresh.id
+    && !await prime(), '26) 未命中仍走普通想法，隔轮回到同一话题也不重推');
+  await world.stop();
+}
+
 /* 27) 只带 2 小时内的；开关关掉就一条都不带 */
 {
   const build = async (ageHours: number, share: boolean) => {
@@ -917,6 +1038,7 @@ const ok = (cond: boolean, msg: string) => {
   internals.absorbThoughts(new Date());
   const selfCards = store.active().filter((c) => c.kind === 'self');
   ok(selfCards.length === 1, '28) 9 分那条收成了卡片，4 分的不收');
+  ok(selfCards[0]?.basis === 'inferred', '28) 独处想法收成推测卡');
   ok(String(selfCards[0]?.text ?? '').startsWith('独处时写下：'), '28) 卡片带「独处时写下」，不会被当成此刻的想法');
   ok(String(selfCards[0]?.text ?? '').includes('准话'), '28) 收的是正文');
   ok(store.active().length === 1, '28) 只写了一张');

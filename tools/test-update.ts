@@ -50,6 +50,7 @@ const first = store.all()[0]!;
 raw.add([{ cursor: sourceEvent.cursor, ts: sourceEvent.ts, sender: sourceEvent.senderKey, text: sourceEvent.text }]);
 ok(/· [0-9a-f]{8}）/.test(wrote), '01) 写入回执带 8 位编号');
 ok(logs.some((l) => l.msg.includes('写入') && l.meta?.id === first.id.slice(0, 8)), '02) 写入成功会记日志');
+ok(first.basis === 'inferred', '02a) 有原话但没传 basis 时按推测');
 
 await call('mcore_update', { id: first.id.slice(0, 8), weight: 0.9 });
 const weighted = store.find(first.id) as { weight: number };
@@ -112,6 +113,38 @@ await call('mcore_update', { id: unkept.id, keepLongTerm: true });
 ok(unkept.keepLongTerm === true, '13) 工具可原地设为长期保留');
 await call('mcore_update', { id: unkept.id, keepLongTerm: false });
 ok(!unkept.keepLongTerm && unkept.status === 'active', '13) 取消只改标记，不删除');
+
+await call('mcore_write', { kind: 'fact', text: '主人喜欢茉莉花茶。', basis: 'inferred' });
+const guess = store.active().find((card) => card.text.includes('茉莉'))!;
+ok(guess.basis === 'inferred' && guess.src?.cursor === 11, '14) 有原话指针仍可明确标推测');
+await call('mcore_update', { id: guess.id, sourceQuote: sourceEvent.text });
+ok(guess.basis === 'inferred', '15) 旧出处不能确认推测');
+sourceEvent = { ...sourceEvent, cursor: 12, ts: new Date().toISOString(), text: '没错，我喜欢茉莉花茶。' };
+await call('mcore_update', { id: guess.id, sourceQuote: '我喜欢桂花乌龙茶。' });
+ok(guess.basis === 'inferred' && guess.src?.cursor === 11, '16) 摘录未核实不升级、不替换出处');
+await call('mcore_update', { id: guess.id, sourceQuote: '我喜欢茉莉花茶' });
+ok(guess.basis === 'said' && guess.src?.cursor === 12, '17) 仅凭核实的原话可原地确认推测');
+await call('mcore_update', { id: guess.id, basis: 'inferred' });
+ok(guess.basis === 'inferred', '18) 显式修改依据生效');
+await call('mcore_update', { id: guess.id, text: '主人平日喜欢茉莉花茶。' });
+const revised = store.active().find((card) => card.text.includes('茉莉'))!;
+ok(revised.basis === 'inferred' && !revised.src, '19) 无新依据改写仍为推测');
+sourceEvent = { ...sourceEvent, cursor: 13, ts: new Date().toISOString(), text: '我只在周末喝茉莉花茶。' };
+await call('mcore_update', { id: revised.id, text: '主人只在周末喝茉莉花茶。', sourceQuote: sourceEvent.text });
+const confirmed = store.active().find((card) => card.text.includes('茉莉'))!;
+ok(confirmed.basis === 'said' && confirmed.src?.cursor === 13 && revised.basis === 'inferred', '20) 改口核对成功只升级新版');
+const invalidWrite = await call('mcore_write', { kind: 'fact', text: '无效依据', basis: 'maybe' });
+const invalidEdit = await call('mcore_update', { id: confirmed.id, basis: 'maybe' });
+ok(invalidWrite.includes('basis') && invalidEdit.includes('basis') && confirmed.basis === 'said', '21) 工具拒绝非法依据');
+
+await call('mcore_write', { kind: 'fact', text: '主人周六去爬山。', basis: 'said' });
+const hiked = store.active().find((card) => card.text.includes('爬山'))!;
+await call('mcore_update', { id: hiked.id, text: '主人周六去徒步。' });
+const hikedNew = store.active().find((card) => card.text.includes('徒步'))!;
+ok(hikedNew.basis === 'inferred' && hiked.status === 'retired', '22) 明说卡改正文且无新原话 → 新版按推测');
+const basisBefore = hikedNew.basis;
+await call('mcore_update', { id: hikedNew.id, weight: 0.8 });
+ok(store.find(hikedNew.id)!.basis === basisBefore, '23) 只改元数据不动依据');
 
 await world.stop();
 console.log(bad ? `\n${bad} 项失败（共 ${total}）` : `\n全部通过（共 ${total} 项）`);

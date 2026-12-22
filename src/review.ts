@@ -136,7 +136,10 @@ export class MemoryReview {
           report.duplicate += 1;
           continue;
         }
-        const saved = this.store.add({ kind: first.kind, text: summary, weight: Math.max(...group.map((card) => card.weight)), scope: first.scope, source: 'review', origin: 'review', summaryOf: group.map((card) => card.id) });
+        const saved = this.store.add({
+          kind: first.kind, text: summary, basis: 'inferred', weight: Math.max(...group.map((card) => card.weight)),
+          scope: first.scope, source: 'review', origin: 'review', summaryOf: group.map((card) => card.id),
+        });
         if (saved.merged) report.duplicate += 1;
         else report.summarized += 1;
       }

@@ -61,11 +61,13 @@ try {
   assert.deepEqual(cards.slice(1), before.slice(1));
   const summary = new CardStore(temp).all().find((card) => card.summaryOf?.length)!;
   assert.equal(summary.source, 'review');
+  assert.equal(summary.basis, 'inferred');
   assert.equal(summary.weight, 0.2);
   assert.deepEqual(summary.summaryOf, [cards[1].id, cards[2].id]);
   const restored = new CardStore(mkdtempSync(join(tmpdir(), 'mcore-review-import-')));
   restored.importCards(JSON.parse(JSON.stringify(store.all())));
   assert.deepEqual(restored.find(summary.id)?.summaryOf, summary.summaryOf);
+  assert.equal(restored.find(summary.id)?.basis, 'inferred');
 
   answer = { suggestions: [{ action: 'summarize', sources: [1, 2], reason: '与已有摘要重复', conflict: false, summary: summary.text }] };
   const duplicate = await review.assess(refs().slice(1, 3));

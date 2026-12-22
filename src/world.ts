@@ -20,6 +20,7 @@ import {
   CardStore,
   RawLog,
   ensureDir,
+  isCardBasis,
   lastMemoryTouch,
   maskSender,
   readJson,
@@ -70,6 +71,15 @@ function isOutboundOrReceipt(event: { senderKey?: string; type?: string; tags?: 
 function clip(text: string, limit: number): string {
   const s = String(text ?? '').replace(/\s+/g, ' ').trim();
   return s.length > limit ? `${s.slice(0, limit)}…` : s;
+}
+
+function recallText(card: Card, limit: number): string {
+  return clip(card.text, limit) + (card.basis === 'inferred' ? '（这是我的推测，主人没确认过）' : '');
+}
+
+function statesChange(text: string): boolean {
+  const statement = /(?:^|[，,\s])(?:后来|现在|这次|所以)?我(?:后来|现在|这次|已经|之前|还是)?(?:改主意了|改(?:变)?了(?:自己的)?(?:主意|想法|看法)|想错了|(?:决定)?改成|不再(?:觉得|认为|想|打算))/u;
+  return text.split(/[。！；.!;]/).some(sentence => statement.test(sentence) && !/[？?吗]|不确定|拿不准/.test(sentence));
 }
 
 /** 原话要落进卡片，先把明显的号码抹掉：卡片会被导出、被展示，原话不该泄。 */
@@ -167,6 +177,7 @@ export class MemoryCoreWorld implements World {
   private pendingFollowUp: { id: string; until: number } | null = null;
   /** 已经为哪一句做过预激活，同一句不重复推。 */
   private primedFor = '';
+  private readonly pendingChanges = new Set<string>();
   private lastContextAt = 0;
   private lastSaveAt = 0;
   private site: MemorySite | null = null;
@@ -637,7 +648,7 @@ export class MemoryCoreWorld implements World {
         lines.push(`## ${title[kind]}（${group.length}）`, '');
         for (const card of group) {
           const when = formatLocal(card.createdAt, this.tz()).slice(0, 10);
-          const meta = [`${when}`, `权重 ${card.weight.toFixed(2)}`, card.tags.length ? card.tags.map((t) => `#${t}`).join(' ') : '']
+          const meta = [`${when}`, `权重 ${card.weight.toFixed(2)}`, card.basis && `依据 ${card.basis}`, card.tags.length ? card.tags.map((t) => `#${t}`).join(' ') : '']
             .filter(Boolean)
             .join(' · ');
           const due = card.dueAt ? `（${card.done ? '已完成' : '未完成'} · 截止 ${formatLocal(card.dueAt, this.tz())}）` : '';
@@ -899,6 +910,7 @@ export class MemoryCoreWorld implements World {
     if (card.status === 'retired') return '这条已经退休（或被新卡替代）了，改它不会生效；要恢复请先在界面上恢复。';
 
     const has = (k: string) => Object.prototype.hasOwnProperty.call(args, k);
+    if (args.basis !== undefined && !isCardBasis(args.basis)) return 'basis 只能是 said / inferred。';
     const text = has('text') ? str(args.text, 500).trim() : undefined;
     const kindRaw = has('kind') ? String(args.kind ?? '') : '';
     if (kindRaw && !CARD_KINDS.includes(kindRaw as CardKind)) {
@@ -919,16 +931,20 @@ export class MemoryCoreWorld implements World {
     const doneProvided = typeof args.done === 'boolean';
     const done = doneProvided ? Boolean(args.done) : card.done;
     const keepLongTerm = typeof args.keepLongTerm === 'boolean' ? args.keepLongTerm : undefined;
+    const sourceQuote = typeof args.sourceQuote === 'string' ? args.sourceQuote.replace(/\s+/g, ' ').trim() : '';
+    const candidate = sourceQuote.length >= 6 ? this.recentSource(sourceQuote) : undefined;
+    const src = candidate && Date.parse(candidate.ts) >= Date.parse(card.createdAt)
+      && !(candidate.cursor === card.src?.cursor && candidate.ts === card.src?.ts) ? candidate : undefined;
+    // 改正文等于换了说法：没新核实过的原话，就别顶着旧卡「明说」的身份
+    const rewritten = args.basis ?? (src ? 'said' : 'inferred');
+    const basis = args.basis ?? (src && card.basis === 'inferred' ? 'said' : card.basis);
 
     // 正文变了：写新卡接替，旧卡留档（不抹掉「当时是怎么记的」）
     if (text && text !== card.text) {
-      const sourceQuote = typeof args.sourceQuote === 'string' ? args.sourceQuote.replace(/\s+/g, ' ').trim() : '';
-      const candidate = sourceQuote.length >= 6 ? this.recentSource(sourceQuote) : undefined;
-      const src = candidate && Date.parse(candidate.ts) >= Date.parse(card.createdAt)
-        && !(candidate.cursor === card.src?.cursor && candidate.ts === card.src?.ts) ? candidate : undefined;
       const res = this.store.add({
         kind,
         text,
+        basis: rewritten,
         weight,
         tags: [...tags],
         dueAt,
@@ -952,6 +968,8 @@ export class MemoryCoreWorld implements World {
     }
 
     const patch: Partial<typeof card> = {};
+    if (basis !== card.basis) patch.basis = basis;
+    if (src && card.basis === 'inferred') patch.src = src;
     if (kind !== card.kind) patch.kind = kind;
     if (weight !== card.weight) patch.weight = weight;
     if (has('tags')) patch.tags = [...tags];
@@ -975,6 +993,7 @@ export class MemoryCoreWorld implements World {
 
   private handleWrite(args: Record<string, unknown>): string {
     if (!this.cfg().memoryEnabled) return '记忆已关闭（设置页里可以打开）。';
+    if (args.basis !== undefined && !isCardBasis(args.basis)) return 'basis 只能是 said / inferred。';
     const kind = String(args.kind ?? '') as CardKind;
     if (!CARD_KINDS.includes(kind)) return 'kind 只能是 fact / self / episode / promise / note。';
     const text = str(args.text, 500);
@@ -991,6 +1010,7 @@ export class MemoryCoreWorld implements World {
     const res = this.store.add({
       kind,
       text,
+      basis: args.basis ?? 'inferred',
       weight: num(args.weight, 0.5, 0, 1),
       tags: Array.isArray(args.tags) ? (args.tags as unknown[]).map((t) => String(t)) : [],
       dueAt,
@@ -1156,7 +1176,7 @@ export class MemoryCoreWorld implements World {
         lines.push('【没做完的承诺】');
         for (const c of open) {
           const due = c.dueAt ? ` 截止 ${formatLocal(c.dueAt, tz)}` : '';
-          push(`· ${c.id.slice(0, 8)} ${clip(c.text, 90)}${due}`);
+          push(`· ${c.id.slice(0, 8)} ${recallText(c, 90)}${due}`);
         }
       }
       const today = this.plans.filter((p) => !p.done);
@@ -1230,7 +1250,7 @@ export class MemoryCoreWorld implements World {
       const why = hit.length ? ` 〔${hit.join('+')}〕` : '';
       // 行首这 8 位就是 id：改口/作废时要用它传给 mcore_write 的 closes
       const summary = pool.corrected.has(card.id) ? '〔成长档案更正〕' : card.summaryOf?.length ? '〔提炼〕' : '';
-      return `· ${card.id.slice(0, 8)} ${cold}${formatLocal(card.createdAt, tz).slice(5)} ${summary}${clip(card.text, 110)}${tag}${mark}${why}`;
+      return `· ${card.id.slice(0, 8)} ${cold}${formatLocal(card.createdAt, tz).slice(5)} ${summary}${recallText(card, 110)}${tag}${mark}${why}`;
     };
 
     // 漏检记录：本地留一份，用来补同义词表；同一条查询 10 分钟内只记一次
@@ -1257,7 +1277,7 @@ export class MemoryCoreWorld implements World {
         for (const card of weak.slice(0, 2)) push(cardLine(card));
       }
     } else {
-      for (const card of cards) if (push(cardLine(card))) usedIds.push(card.id);
+      for (const card of cards) if (push(cardLine(card)) && strongIds.has(card.id)) usedIds.push(card.id);
     }
     this.store.touch(usedIds);
     return lines.length ? lines.join('\n') : '没有找到相关的记忆。';
@@ -1336,7 +1356,7 @@ export class MemoryCoreWorld implements World {
     const out: string[] = [];
     const pool = this.recallCards([card]);
     const label = pool.corrected.size ? '成长档案更正' : '这条记忆';
-    out.push(`【${label}】· ${card.id.slice(0, 8)} ${formatLocal(card.createdAt, tz).slice(5)} ${clip(pool.cards[0].text, 160)}（${card.kind}${card.status === 'retired' ? '，已退休' : ''}）`);
+    out.push(`【${label}】· ${card.id.slice(0, 8)} ${formatLocal(card.createdAt, tz).slice(5)} ${recallText(pool.cards[0], 160)}（${card.kind}${card.status === 'retired' ? '，已退休' : ''}）`);
 
     if (!card.src) {
       out.push('这条没有可核对的原话；不要把卡片内容当成对方亲口说过的话。');
@@ -1659,7 +1679,7 @@ export class MemoryCoreWorld implements World {
   ): Promise<boolean> {
     if (!this.host) return false;
     try {
-      await this.host.pushEvent(
+      const delivered: unknown = await this.host.pushEvent(
         {
           type,
           ts: new Date().toISOString(),
@@ -1670,7 +1690,7 @@ export class MemoryCoreWorld implements World {
         },
         { trigger },
       );
-      return true;
+      return type !== 'mcore.prime' || delivered !== false;
     } catch (error) {
       try {
         this.host.log?.warn?.('[memory-core] 推送失败', String(error));
@@ -1730,24 +1750,34 @@ export class MemoryCoreWorld implements World {
     // 她一个人待着时写下的那句：优先挑和这句话沾边的那条。
     // 措辞是「写过」不是「想过」——那句话是另一次调用产出的，她并没有真的经历那个思考过程，
     // 说成回忆就是在逼她认领一段不存在的经历。
-    const think = this.cfg().shareSelfThought === false ? null : this.pickSelfThought(now, turn.text);
-    if (!picked.length && !think) return;
+    const change = cfg.shareSelfThought === false ? null : this.pickReviewChange(turn.text);
+    const think = cfg.shareSelfThought === false || change ? null : this.pickSelfThought(now, turn.text);
+    if (!picked.length && !think && !change) return;
 
     const tz = this.tz();
     const parts: string[] = [];
+    if (change) parts.push(change.text);
     if (think) {
       const when = think.ts ? formatLocal(think.ts, tz).slice(11, 16) : '';
       parts.push(`（${when ? `${when} ` : ''}你一个人时在本子上写过：${clip(think.text, 70)}——不一定是你现在的想法，看着用。）`);
     }
     if (picked.length) {
-      const body = picked.map((c) => `· ${clip(c.text, 60)}（${formatLocal(c.createdAt, tz).slice(5, 10)}）`).join('\n');
+      const body = picked.map((c) => `· ${recallText(c, 60)}（${formatLocal(c.createdAt, tz).slice(5, 10)}）`).join('\n');
       parts.push(`（你想起几件事（不是对方刚说的），合适就用，别当清单念：\n${body}）`);
     }
+    if (change) {
+      if (this.pendingChanges.has(change.afterId)) return;
+      this.pendingChanges.add(change.afterId);
+    }
     const ok = await this.push('mcore.prime', parts.join('\n'), 'piggyback');
+    if (change) this.pendingChanges.delete(change.afterId);
     if (!ok) return;
     this.primedFor = key;
     if (picked.length) this.store.prime(picked.map((c) => c.id));
-    if (think) {
+    if (change) {
+      (this.state.primedChanges ??= {})[change.topicId] = change.afterId;
+      this.save(true);
+    } else if (think) {
       // 记下来，同一条想法只推一次；错过了就等她自己再想一条
       this.state.lastSelfThoughtId = think.id;
       this.save();
@@ -1944,6 +1974,7 @@ export class MemoryCoreWorld implements World {
         this.store.add({
           kind: 'self',
           text,
+          basis: 'inferred',
           weight: 0.6,
           // 打个标签：星图的航道（跨区同标签连线）和图例才认得出来这是「独处」来的
           tags: ['独处'],
@@ -1963,6 +1994,59 @@ export class MemoryCoreWorld implements World {
         // ignore
       }
     }
+  }
+
+  private pickReviewChange(query: string): { topicId: string; afterId: string; text: string } | null {
+    const dir = join(this.dataDir, '..', 'self-awareness');
+    const file = join(dir, 'reflections.jsonl');
+    if (!existsSync(file)) return null;
+    const tokens = new Set(tokenize(query).filter(isContentToken));
+    if (!tokens.size) return null;
+    const editsFile = join(dir, 'growth-edits.json');
+    const edits = existsSync(editsFile) ? readJson<unknown>(editsFile, null) : [];
+    if (!Array.isArray(edits) || !edits.every(edit => typeof edit?.id === 'string'
+      && typeof edit.version === 'string' && (edit.text === null || typeof edit.text === 'string'))) return null;
+    const blocked = new Set(edits.map(edit => edit.id));
+    const seen = new Set<string>();
+    let thoughts: ReturnType<MemoryCoreWorld['readThoughts']> | undefined;
+    try {
+      for (const line of readFileSync(file, 'utf8').split('\n').reverse()) {
+        if (!line.trim()) continue;
+        const entries = JSON.parse(line)?.review?.entries;
+        if (!Array.isArray(entries)) continue;
+        for (const entry of entries) {
+          if (typeof entry?.topic !== 'string') continue;
+          const topic = entry.topic.normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+          if (seen.has(topic)) continue;
+          seen.add(topic);
+          const { sources, change } = entry;
+          if (!change || !Array.isArray(sources) || sources.length > 8 || sources.length !== new Set(sources).size) continue;
+          const { beforeId, afterId, whyQuote } = change;
+          if (!beforeId || !afterId || beforeId === afterId || !sources.includes(beforeId) || !sources.includes(afterId)) continue;
+          const hits = tokenize(topic).filter(word => tokens.has(word));
+          if (!hits.length) continue;
+          const topicId = createHash('sha256').update(JSON.stringify(['topic', topic])).digest('hex');
+          if (blocked.has(topicId) || this.state.primedChanges?.[topicId] === afterId) continue;
+          thoughts ??= this.readThoughts(Infinity);
+          const matches = thoughts.filter(thought => sources.includes(thought.id));
+          if (matches.length !== sources.length || new Set(matches.map(thought => thought.id)).size !== sources.length) continue;
+          const before = matches.find(thought => thought.id === beforeId)!;
+          const after = matches.find(thought => thought.id === afterId)!;
+          if (before.text === after.text || !(Date.parse(before.ts) < Date.parse(after.ts)) || !statesChange(after.text)) continue;
+          const earlier = tokenize(before.text);
+          const later = tokenize(after.text);
+          if (!hits.some(word => earlier.includes(word) && later.includes(word))) continue;
+          const reason = typeof whyQuote === 'string' && whyQuote.trim() && whyQuote.length <= 40 && after.text.includes(whyQuote)
+            ? ` 原因：${whyQuote}` : '';
+          const date = (ts: string) => formatLocal(ts, this.tz()).slice(0, 10);
+          return { topicId, afterId, text: `（这是我的想法，主人未确认，合适才提。${date(before.ts)} 我当时写下：${clip(before.text, 70)}`
+            + ` ${date(after.ts)} 后来我改了想法：${clip(after.text, 100)}${reason}）` };
+        }
+      }
+    } catch {
+      return null;
+    }
+    return null;
   }
 
   /**
@@ -1990,7 +2074,7 @@ export class MemoryCoreWorld implements World {
       } catch {
         continue;
       }
-      if (!t.text) continue;
+      if (typeof t?.text !== 'string' || !t.text.trim()) continue;
       const at = Date.parse(String(t.ts ?? ''));
       if (!Number.isFinite(at)) continue;
       // 2 小时：攒太久就过时了——那时候连「当时什么感觉」都不成立了
@@ -2073,7 +2157,7 @@ export class MemoryCoreWorld implements World {
     const card = due[0];
     const dueAt = Date.parse(card.dueAt ?? '');
     const late = Number.isFinite(dueAt) ? humanSpan(nowMs - dueAt) : '';
-    const text = `（答应过的事到点了：${clip(card.text, 80)}${late ? ` · 已经过了 ${late}` : ''}。`
+    const text = `（答应过的事到点了：${recallText(card, 80)}${late ? ` · 已经过了 ${late}` : ''}。`
       + '先确认做到没有；没做到就直说，别绕。）';
     const ok = await this.push('mcore.due', text, 'flush');
     if (!ok) return;
@@ -2229,7 +2313,7 @@ export class MemoryCoreWorld implements World {
   private reasonFor(now: Date): string {
     const p = localParts(now, this.tz());
     const open = this.store.openPromises(3);
-    if (open.length) return `上次没做完：${clip(open[0].text, 60)}。`;
+    if (open.length) return `上次没做完：${recallText(open[0], 60)}。`;
     const upcoming = this.plans
       .filter((item) => !item.done && (hmToMinutes(item.time) ?? 0) >= p.minutes)
       .sort((a, b) => (hmToMinutes(a.time) ?? 0) - (hmToMinutes(b.time) ?? 0))[0];

@@ -7,6 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MemoryCoreWorld } from '../src/world.ts';
 import { MEMORY_CORE_DEFAULTS } from '../src/config.ts';
+import { rankCardsScored } from '../src/recall.ts';
+import { CardStore } from '../src/store.ts';
+import type { SiteHooks } from '../src/site.ts';
 
 let bad = 0;
 let total = 0;
@@ -68,6 +71,55 @@ async function main() {
       String(await world.tools().find((t) => t.name === name)!.handler(args));
     await call('mcore_write', { kind: 'fact', text: '下午想喝奶茶。', weight: 0.5 });
     ok((await call('mcore_recall', { query: '珍珠' })).includes('奶茶'), '08) 自定义同义词生效');
+    await world.stop();
+  }
+
+  {
+    const { world } = boot();
+    await start(world);
+    const { store } = world as unknown as { store: CardStore };
+    const tools = world.tools();
+    const write = tools.find((t) => t.name === 'mcore_write')!;
+    const recall = async (args: Record<string, unknown>) => String(await tools.find((t) => t.name === 'mcore_recall')!.handler(args));
+    const mark = '（这是我的推测，主人没确认过）';
+    const old = store.add({ kind: 'fact', text: '她养了一只橘猫', createdAt: '2026-05-01T01:30:00Z' }).card;
+    ok(await recall({}) === `· ${old.id.slice(0, 8)} 05-01 09:30 ${old.text}`, '09) 老卡最近召回文案逐字不变');
+    const query = '蓝莓芝士蛋糕';
+    await write.handler({ kind: 'fact', text: '她喜欢蓝莓芝士蛋糕', weight: 0.6 });
+    const guess = store.active().find((card) => card.text.includes(query))!;
+    ok(!guess.src && guess.basis === 'inferred', '10) 无原话且未指定时写成推测');
+    for (let i = 0; i < 3; i++) {
+      const hit = await recall({ query });
+      ok(hit.includes('【没有对得上的，下面只是沾边】') && hit.includes(guess.text + mark), `11) 第 ${i + 1} 次精确命中仍标推测、只进弱档`);
+      await recall({});
+    }
+    ok(guess.basis === 'inferred' && guess.weight === 0.6 && !guess.uses && !guess.lastUsedAt, '12) 重复搜索和最近召回不强化推测');
+    const opts = { query, limit: 1, useAging: true, now: Date.now() };
+    const hit = rankCardsScored([guess], opts)[0];
+    const touched = rankCardsScored([{ ...guess, lastUsedAt: new Date(opts.now).toISOString() }], opts)[0];
+    ok(hit.tier === 'weak' && hit.score === touched.score && rankCardsScored([guess], { limit: 1 })[0].tier === 'weak',
+      '13) 推测在搜索和最近都不进 strong，旧使用时间也不加分');
+    ok((await recall({ id: guess.id })).includes(guess.text + mark), '14) 查出处也标推测');
+    await write.handler({ kind: 'fact', text: '她买过蓝莓芝士蛋糕', basis: 'said' });
+    const said = store.active().find((card) => card.text.includes('买过'))!;
+    const mixed = await recall({ query });
+    const [strong, weak] = mixed.split('【可能沾边，别当准】');
+    ok(said.basis === 'said' && strong.includes(said.text) && !strong.includes(mark) && weak?.includes(guess.text + mark),
+      '15) 明说进强档且不误标，同词推测进弱档');
+    await write.handler({ kind: 'promise', text: '周末陪她去野餐', dueAt: 'none', basis: 'inferred' });
+    ok((await recall({ mode: 'open' })).includes('周末陪她去野餐' + mark), '16) 未完承诺也标推测');
+
+    const hooks = (world as unknown as { siteHooks(): SiteHooks }).siteHooks();
+    const backup = JSON.parse(hooks.exportAll('json').body);
+    const md = hooks.exportAll('md').body;
+    ok(md.includes('inferred') && md.includes('said'), '17) Markdown 导出带两种依据');
+    const restored = boot();
+    await start(restored.world);
+    (restored.world as unknown as { siteHooks(): SiteHooks }).siteHooks().importData(backup);
+    const disk = new CardStore(join(restored.root, 'memory-core'));
+    ok(disk.find(guess.id)?.basis === 'inferred' && disk.find(said.id)?.basis === 'said' && !('basis' in disk.find(old.id)!),
+      '18) JSON 导出、恢复和重读保留两种依据，老卡仍未标注');
+    await restored.world.stop();
     await world.stop();
   }
 

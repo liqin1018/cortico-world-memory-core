@@ -239,7 +239,7 @@ export interface ScoredCard {
   bigrams: number;
   /** 实际对上的词（含同义词扩展），给召回行做解释。 */
   matched: string[];
-  /** strong = 真的对上了，weak = 只是靠权重/新鲜度浮上来的 */
+  /** strong = 真的对上了，weak = 仅供参考（含未确认的推测） */
   tier: 'strong' | 'weak';
 }
 
@@ -272,7 +272,7 @@ export function rankCardsScored(cards: readonly Card[], opts: RankOptions): Scor
       tagHit: 0,
       bigrams: 0,
       matched: [],
-      tier: 'strong' as const,
+      tier: card.basis === 'inferred' ? 'weak' : 'strong',
     }));
   }
   // 「今天」「回来」这类词到处都是，命中它们不算线索。文档频率只能挡掉极端常见的，
@@ -316,7 +316,7 @@ export function rankCardsScored(cards: readonly Card[], opts: RankOptions): Scor
     // 权重刻意压得很小（0.15 上限），压不倒一个关键词命中（2 分）。
     const lastUsed = Date.parse(card.lastUsedAt ?? '');
     const glow =
-      opts.useAging && Number.isFinite(lastUsed)
+      opts.useAging && card.basis !== 'inferred' && Number.isFinite(lastUsed)
         ? 0.15 * Math.exp(-(now - lastUsed) / (30 * 86_400_000))
         : 0;
     // BM25 的量级是 0~25，乘 0.25 压回和旧版相近的比例：正文相关仍占主导，
@@ -351,7 +351,7 @@ export function rankCardsScored(cards: readonly Card[], opts: RankOptions): Scor
       // 只靠权重和新鲜度浮上来的，一律算「可能沾边」。
       // 分档靠「实词命中数」而不是裸分：BM25 在「今天」这种高频词上也会给分，
       // 但停用词表已经把这类词从 bigrams 里剔掉了，用它分档才不会被带偏。
-      tier: (x.bigrams >= 2 || (x.bigrams >= 1 && x.lexical >= 2.2) || x.tagHit >= 0.6
+      tier: (x.card.basis !== 'inferred' && (x.bigrams >= 2 || (x.bigrams >= 1 && x.lexical >= 2.2) || x.tagHit >= 0.6)
         ? 'strong'
         : 'weak') as 'strong' | 'weak',
     }));
