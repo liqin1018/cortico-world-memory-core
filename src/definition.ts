@@ -40,7 +40,7 @@ const EVENTS: EventDescribe[] = [
   },
   {
     type: 'mcore.nightly',
-    description: { zh: '夜间整理：唤醒一轮，让它把今天写成几条 episode（默认关闭）。', en: 'Nightly consolidation turn (off by default).' },
+    description: { zh: '夜间整理：夜里把当天对话备成一份材料，下次聊天时交付；不额外唤醒（默认开启）。', en: 'Nightly consolidation: prepares notes from today\'s chat and delivers them on the next turn; no extra wake-up (on by default).' },
     trigger: 'flush',
   },
 ];

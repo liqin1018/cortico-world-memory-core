@@ -10,6 +10,7 @@
 - **点星就能查**：搜索、分类、缩放，点开一颗星查看档案；有出处时还能核对当时的主人原话。
 - **重要的留得住**：长期保留不会沉到冷层；暂时用不到的记忆归冷后仍然搜得到。
 - **本地优先**：卡片、原文和备份都在本机，常驻约 1,000 token。
+- **和自我意识的分工**：这里负责「对话查漏补记」——把主人说过、值得记的事补成卡；自我意识负责她独处时的复盘，不改记忆卡。
 
 <p align="center"><b>QQ 交流群：745879632</b> · <a href="https://github.com/liqin1018/cortico-world-memory-core">GitHub</a> · <a href="https://www.npmjs.com/package/cortico-world-memory-core">npm</a></p>
 
