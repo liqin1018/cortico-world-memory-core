@@ -2,7 +2,8 @@
  * 冲动链路：自我意识写下的「想说话」，记忆核心要能读出来、提前开口、并且只用一次。
  * 跑法：node --experimental-transform-types --no-warnings tools/test-urge.ts
  */
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mock } from 'node:test';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MemoryCoreWorld } from '../src/world.ts';
@@ -88,7 +89,7 @@ async function run(withUrge: boolean): Promise<{ pushed: string; lastUrgeId?: st
   return { pushed, lastUrgeId };
 }
 
-for (const scenario of ['send', 'new-message', 'busy', 'quiet', 'incomplete', 'finished']) {
+for (const scenario of ['send', 'new-message', 'no-more-questions', 'busy', 'quiet', 'incomplete', 'finished']) {
   const root = makeRoot(false);
   const now = Date.now();
   const at = (minutes: number) => new Date(now + minutes * 60_000).toISOString();
@@ -148,6 +149,7 @@ for (const scenario of ['send', 'new-message', 'busy', 'quiet', 'incomplete', 'f
   await restarted.start(fakeHost);
   await restarted.maybeProactive(new Date());
   if (scenario === 'new-message') events.push({ ...owner, cursor: 23, ts: at(0), text: '我回来了' });
+  if (scenario === 'no-more-questions') events.push({ ...owner, cursor: 23, ts: at(0), text: '这次不用追问我' });
   const rendered = deferred[0]?.();
   if (scenario === 'send') {
     ok(deferred.length === 1 && Boolean(rendered?.includes('海边') && rendered.includes('pet_say')), '桌宠接话：重启后送出一次原话题，目标为桌宠');
@@ -155,6 +157,9 @@ for (const scenario of ['send', 'new-message', 'busy', 'quiet', 'incomplete', 'f
     ok(deferred.length === 1 && restarted.state.lastUrgeId === 'chat-next', '桌宠接话：发送后不再排队');
   } else if (scenario === 'new-message') {
     ok(deferred.length === 1 && rendered === null && !restarted.state.lastUrgeId, '桌宠接话：排队后收到新消息，取消且不扣次数');
+  } else if (scenario === 'no-more-questions') {
+    ok(deferred.length === 1 && rendered === null && !restarted.state.proactiveCount && !restarted.state.lastUrgeId,
+      '相处：排队后主人明确不用追问，投递前取消且不扣次数');
   } else {
     ok(deferred.length === 0, '桌宠接话：免打扰时不排队');
   }
@@ -186,6 +191,101 @@ for (const scenario of ['send', 'new-message', 'busy', 'quiet', 'incomplete', 'f
   const without = await run(false);
   ok(!without.pushed, '05) 没有冲动时，不会提前开口');
 }
+
+const sibling = new URL('../../cortico-world-self-awareness/src/world.ts', import.meta.url);
+if (existsSync(sibling)) {
+  const { SelfAwarenessWorld } = await import(sibling.href);
+  const originalFetch = globalThis.fetch;
+  const now = Date.parse('2026-12-23T04:00:00Z');
+  const minute = 60_000;
+  const stamp = (offset: number) => new Date(now + offset * minute).toISOString();
+  mock.timers.enable({ apis: ['Date'], now: now - 1440 * minute });
+  try {
+    for (const history of [false, true]) {
+      mock.timers.setTime(now - 1440 * minute);
+      const root = makeRoot(false);
+      const cfg = { ...MEMORY_CORE_DEFAULTS, enabled: true, siteEnabled: false, nightlyConsolidate: false, sleepStart: '', sleepEnd: '',
+        quietStart: '', quietEnd: '', proactiveDailyCap: 2, proactiveMinGapMin: 90, idleGateMin: 6, captureBackfill: false };
+      const context = { cfg, dataDir: root, timezone: 'Asia/Shanghai', botDir: root };
+      const advice = '以后我抱怨工作时，先听我说完，别急着给建议，也不用追着问。';
+      const source = { cursor: 11, ts: stamp(-2400), senderKey: 'desktop-pet.chat', text: advice, meta: { userId: 'local-owner' } };
+      const events = history ? [source] : [];
+      const answer = { cursor: 22, ts: stamp(0), type: 'desktop-pet.self', meta: { kind: 'say' }, text: '我听着，你还想接着说说吗？' };
+      const pushed: { type: string; text: string }[] = [];
+      const deferred: (() => string | null)[] = [];
+      const host = {
+        log: { info() {}, warn() {} },
+        store: { range: (query: { source?: string; limit?: number; fromCursor?: number }) => query.source ? [answer]
+          : events.filter(event => event.cursor >= (query.fromCursor ?? 0)).slice(-(query.limit ?? 80)) },
+        pushEvent: async (event: typeof pushed[number]) => { pushed.push(event); return true; },
+        pushDeferred: (event: { render(): string | null }) => deferred.push(event.render),
+      };
+      const core = new MemoryCoreWorld(context as never);
+      const memory = core as unknown as {
+        state: { proactiveCount?: number; proactiveDueAt?: string; chatFollowUp?: unknown };
+        maybePreactivate(now: Date): Promise<void>; maybeProactive(now: Date): Promise<void>;
+      };
+      await core.start(host as never);
+      const fish = new SelfAwarenessWorld({ ...context, cfg: { enabled: true, provider: 'custom', baseUrl: 'http://127.0.0.1:9/v1',
+        apiKey: 'k', model: 'fake', siteEnabled: false, probeOnStart: false, urgeEnabled: true } });
+      await fish.start(host);
+      const thought = fish.pool.add({ text: '我在想他抱怨工作的那次。', ts: stamp(-2200), seeds: history ? ['r:11'] : [], mode: 'wonder', importance: 5 });
+      let requests = 0;
+      globalThis.fetch = async (_url, init) => {
+        const { messages, max_tokens } = JSON.parse(String(init?.body));
+        requests++;
+        ok(max_tokens === 600 && messages[1].content.includes(advice) === history, '相处：只在有原话时提供依据，沿用 600 上限');
+        const workVent = { thoughtId: thought.id, ref: 'r:11', action: 'listen-wait' };
+        const content = JSON.stringify([{ topic: '工作抱怨', text: '我想先听他说。', sources: [thought.id], workVent }]);
+        return Response.json({ choices: [{ message: { content } }], usage: { prompt_tokens: 100, completion_tokens: 30 } });
+      };
+      fish.budget.nextDueAt = stamp(-1441);
+      await fish.tick();
+      const written = JSON.parse(readFileSync(join(root, 'self-awareness', 'reflections.jsonl'), 'utf8'));
+      ok(!!written.review.entries[0].workVent === history && fish.budget.tokens === 130 && fish.budget.count === 1,
+        '相处：读取隔夜整理实际落盘结果和预算，历史=' + history);
+      mock.timers.setTime(now);
+      pushed.length = 0;
+      events.push({ ...source, cursor: 21, ts: stamp(0), text: '今天加班又被临时改需求，真的很烦' });
+      core.onTurnEnded();
+      await memory.maybePreactivate(new Date());
+      const primes = pushed.filter(event => event.type === 'mcore.prime');
+      ok(primes.length === Number(history) && (!history || (primes[0].text.includes('先听') && primes[0].text.includes('当下')
+        && !primes[0].text.includes(advice))), '相处：回合结束与心跳只送一次有条件的回应提示，历史=' + history);
+      ok(!!memory.state.chatFollowUp !== history, '相处：相同话头是否保留取决于经历，历史=' + history);
+      mock.timers.setTime(now + 7 * minute);
+      fish.pool.add({ ts: stamp(5), text: '在想他加班的事，想再问问。', mode: 'wonder', seeds: [], importance: 6 });
+      fish.budget.nextDueAt = stamp(90);
+      await fish.tick();
+      const urge = JSON.parse(readFileSync(join(root, 'self-awareness', 'urges.jsonl'), 'utf8'));
+      ok(urge.type === (history ? 'silence' : 'chat-follow-up'), '相处：实际覆盖普通主动与桌宠接话两条路径，历史=' + history);
+      memory.state.proactiveDueAt = stamp(6);
+      await memory.maybeProactive(new Date());
+      const sent = deferred[0]?.();
+      ok(!pushed.some(event => event.type === 'mcore.wake') && (history ? deferred.length === 0 && !memory.state.proactiveCount
+        : deferred.length === 1 && !!sent?.includes('加班') && memory.state.proactiveCount === 1),
+        history ? '相处：实验组无额外追问，普通主动不绕回，不扣次数' : '相处：对照组实际延迟投递一次，并扣一次');
+      if (history) {
+        mock.timers.setTime(now + 21 * minute);
+        await memory.maybeProactive(new Date());
+        ok(!pushed.some(event => event.type === 'mcore.wake') && !memory.state.proactiveCount, '相处：接话窗口过后同一工作冲动也不会补发');
+        events.push({ ...source, cursor: 23, ts: stamp(22), text: '换个话题，聊聊海边的照片' });
+        mock.timers.setTime(now + 22 * minute);
+        core.onTurnEnded();
+        mock.timers.setTime(now + 30 * minute);
+        memory.state.proactiveDueAt = stamp(29);
+        await memory.maybeProactive(new Date());
+        ok(pushed.some(event => event.type === 'mcore.wake') && memory.state.proactiveCount === 1, '相处：换题后普通主动恢复');
+      }
+      ok(requests === 1, '相处：隔夜一次，聊天及接话零请求，历史=' + history);
+      await fish.stop();
+      await core.stop();
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    mock.timers.reset();
+  }
+} else console.log('跳过双插件对照：未安装同级自我意识源码');
 
 console.log(bad ? `\n${bad} 项失败（共 ${total}）` : `\n全部通过（共 ${total} 项）`);
 if (bad) process.exitCode = 1;

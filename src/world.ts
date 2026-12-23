@@ -33,7 +33,7 @@ import {
   type RawEntry,
 } from './store.ts';
 import { importLegacy } from './importer.ts';
-import { isContentToken, rankCardsScored, rankRaw, tokenize } from './recall.ts';
+import { expandTokens, isContentToken, rankCardsScored, rankRaw, tokenize } from './recall.ts';
 import { MemoryReview, REVIEW_LIMIT, reviewStamp } from './review.ts';
 import { advance, applyConversationMood, createInitialState, moodLabel, ownerNeedsSpace } from './state.ts';
 import { formatLocal, hmToMinutes, humanSpan, inWindow, localParts } from './time.ts';
@@ -80,6 +80,20 @@ function recallText(card: Card, limit: number): string {
 function statesChange(text: string): boolean {
   const statement = /(?:^|[，,\s])(?:后来|现在|这次|所以)?我(?:后来|现在|这次|已经|之前|还是)?(?:改主意了|改(?:变)?了(?:自己的)?(?:主意|想法|看法)|想错了|(?:决定)?改成|不再(?:觉得|认为|想|打算))/u;
   return text.split(/[。！；.!;]/).some(sentence => statement.test(sentence) && !/[？?吗]|不确定|拿不准/.test(sentence));
+}
+
+function desktopSpeaker(meta?: Record<string, unknown>): string | undefined {
+  if (meta?.senderId == null && meta?.userId == null) return;
+  return createHash('sha256').update(JSON.stringify([meta?.senderId, meta?.userId])).digest('hex');
+}
+
+const WORK = /工作|上班|加班|改需求|项目|老板|同事/;
+const WORK_EVIDENCE_MS = 14 * 86_400_000;
+
+function workComplaint(text: string): boolean {
+  if (!WORK.test(text) || !/很烦|好烦|真烦|烦死|烦透|太烦|很累|好累|累死|委屈|崩溃|受够|气死|糟心|心累|郁闷|吐槽|抱怨/.test(text)) return false;
+  if (/[?？「」“”"]|(?:朋友|同事|他|她)(?:说|觉得|抱怨|吐槽)|(?:不|没)(?:是|再|想)?(?:太|怎么|那么|很)?(?:烦|累|抱怨|吐槽)/.test(text)) return false;
+  return !/怎么|如何|帮我|帮忙|陪我|给我|我想要|建议|主意|分析|办法|方案|想想|问我|追问|提醒|换(?:个|一个)?话题|聊点别的|静静|不聊|别说|以后|下次/.test(text);
 }
 
 /** 原话要落进卡片，先把明显的号码抹掉：卡片会被导出、被展示，原话不该泄。 */
@@ -172,11 +186,15 @@ export class MemoryCoreWorld implements World {
   private lastUserProbe = 0;
   private lastUserAt: number | null = null;
   /** 对方最近说的那一句（游标 + 文本）：预激活拿它当线索，写卡拿它当出处。 */
-  private lastTurn: { cursor: number; text: string; at: number; sender: string; spoken: string } | null = null;
+  private lastTurn: { cursor: number; text: string; at: number; sender: string; spoken: string; speaker?: string } | null = null;
   private runPhase: RunPhase['state'] = 'idle';
   private pendingFollowUp: { id: string; until: number } | null = null;
   /** 已经为哪一句做过预激活，同一句不重复推。 */
   private primedFor = '';
+  private readonly pendingPrimes = new Set<string>();
+  private primeSession = '';
+  private primeSince = 0;
+  private clues: { key: string; at: number; groups: string[][] }[] = [];
   private readonly pendingChanges = new Set<string>();
   private lastContextAt = 0;
   private lastSaveAt = 0;
@@ -349,6 +367,7 @@ export class MemoryCoreWorld implements World {
   }
 
   async start(host: WorldHost): Promise<void> {
+    this.primeSince = Date.now();
     this.host = host;
     this.stopped = false;
     ensureDir(this.dataDir);
@@ -386,6 +405,8 @@ export class MemoryCoreWorld implements World {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.clues = [];
+    this.primeSession = '';
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.save(true);
@@ -875,7 +896,7 @@ export class MemoryCoreWorld implements World {
     const answer = clip(reply.text ?? '', 120);
     const leftOpen = /还没说完|还没讲完|说到一半|下次接着聊|还有一件事没说/.test(owner)
       || /(?:还没(?:说|讲)|(?:接着|再)(?:讲讲|聊聊|说说)|(?:愿意|想|要不要)(?:跟我)?(?:讲讲|聊聊|说说)|(?:后来|接下来|然后)(?:呢|怎么了)[？?])/.test(answer);
-    this.state.chatFollowUp = owner && leftOpen && !ownerNeedsSpace(owner) && !ownerNeedsSpace(answer)
+    this.state.chatFollowUp = owner && leftOpen && !ownerNeedsSpace(owner) && !ownerNeedsSpace(answer) && !this.skipFollowUp(now)
       ? { cursor: turn.cursor, userAt: new Date(turn.at).toISOString(), endedAt: now.toISOString(), topic: scrubQuote(owner) }
       : undefined;
   }
@@ -1598,7 +1619,8 @@ export class MemoryCoreWorld implements World {
         if (/^\[(表情包|CQ:|图片)/.test(text)) continue;
         if (/^[\p{P}\p{S}\s]+$/u.test(text)) continue;
         if (/^\[[^\]]{0,12}\]$/.test(text.trim())) continue;
-        items.push({ cursor: e.cursor, ts: e.ts, sender: maskSender(key).slice(0, 64), text });
+        const speaker = key === 'desktop-pet.chat' ? desktopSpeaker(e.meta) : undefined;
+        items.push({ cursor: e.cursor, ts: e.ts, sender: maskSender(key).slice(0, 64), text, ...(speaker ? { speaker } : {}) });
       }
       // 按窗口边界推进，不按「最后一个匹配到的 cursor」：窗口里可能一条 external 都没有
       from = to;
@@ -1648,10 +1670,17 @@ export class MemoryCoreWorld implements World {
       let bestCursor = this.lastTurn?.cursor ?? -1;
       let bestSender = this.lastTurn?.sender ?? '';
       let spoken = this.lastTurn?.spoken ?? '';
+      let latest: EventEnvelope | undefined;
+      let unseen = 0;
       for (const e of events) {
         if (isOutboundOrReceipt(e) || !re.test(e.senderKey ?? '')) continue;
         const t = Date.parse(e.ts);
+        if (t > (this.lastUserAt ?? 0) || (t === this.lastUserAt && e.cursor > (this.lastTurn?.cursor ?? -1))) {
+          unseen++;
+          if (e.senderKey === 'desktop-pet.chat' && t <= now && t > now - WORK_EVIDENCE_MS) this.noteWorkRequest(e, events);
+        }
         if (Number.isFinite(t) && (t > best || (t === best && e.cursor > bestCursor))) {
+          latest = e;
           best = t;
           bestText = String(e.text ?? '');
           spoken = typeof e.meta?.text === 'string' ? e.meta.text.trim() : extractUserText(bestText);
@@ -1659,14 +1688,28 @@ export class MemoryCoreWorld implements World {
           bestSender = e.senderKey ?? '';
         }
       }
+      if (latest) {
+        const meta = latest.meta;
+        const known = /^desktop-pet\.(chat|text|message|answer|voice)$/.test(bestSender)
+          || /^(private:|qq\.private\.|qq-official\.c2c[.:]|starpost\.private\.)\S+$/.test(bestSender);
+        const session = known && best >= this.primeSince && Number.isSafeInteger(latest.cursor) && latest.cursor >= 0
+          ? JSON.stringify([latest.run, latest.source, bestSender, meta?.senderId, meta?.userId,
+            meta?.sessionId, meta?.conversationId, meta?.chatId, meta?.threadId])
+          : '';
+        if (!session || session !== this.primeSession || unseen > 1) this.clues = [];
+        this.primeSession = session;
+      }
       this.lastUserAt = best ? best : null;
       // 只留最近这一句：太旧的不算「刚说的」，预激活会误触发
       this.lastTurn = best
-        ? { at: best, text: bestText, cursor: Number.isFinite(bestCursor) ? bestCursor : -1, sender: bestSender, spoken }
+        ? { at: best, text: bestText, cursor: Number.isFinite(bestCursor) ? bestCursor : -1, sender: bestSender, spoken,
+          speaker: latest ? desktopSpeaker(latest.meta) : this.lastTurn?.speaker }
         : null;
     } catch {
       this.lastUserAt = null;
       this.lastTurn = null;
+      this.clues = [];
+      this.primeSession = '';
     }
     return this.lastUserAt;
   }
@@ -1710,6 +1753,52 @@ export class MemoryCoreWorld implements World {
     await this.push('mcore.context', line, 'piggyback', ['snapshot']);
   }
 
+  private pickEpisodes(episodes: Card[], query: string, key: string, at: number, now: number): { direct: Card[]; delayed?: Card } {
+    if (episodes.length < 2) {
+      this.clues = [];
+      return { direct: episodes };
+    }
+    const texts = episodes.map(card => ({ card, text: [card.text, ...card.tags].join(' ').toLowerCase() }));
+    const groups: string[][] = [];
+    const unique = new Map<Card, number>();
+    const synonyms = this.cfg().synonyms;
+    const words = expandTokens(tokenize(query).filter(isContentToken), synonyms).tokens;
+    const grouped = new Set<string>();
+    for (const word of words) {
+      if (grouped.has(word) || !isContentToken(word) || !texts.some(item => item.text.includes(word))) continue;
+      const group = expandTokens([word], synonyms).tokens.filter(isContentToken);
+      for (const alt of group) grouped.add(alt);
+      groups.push(group);
+      const matches = texts.filter(item => group.some(alt => item.text.includes(alt)));
+      if (matches.length === 1) {
+        const card = matches[0].card;
+        unique.set(card, (unique.get(card) ?? 0) + 1);
+      }
+    }
+    const covers = (text: string, clues: string[][]) => clues.every(group => group.some(word => text.includes(word)));
+    const current = texts.filter(({ text }) => covers(text, groups));
+    if (current.length < 2 || !this.primeSession || !groups.length) {
+      this.clues = [];
+      if (current.length === 1) return { direct: [current[0].card] };
+      return { direct: episodes.filter(card => (unique.get(card) ?? 0) >= 2) };
+    }
+
+    const previous = this.clues.filter(clue => clue.key !== key && now - clue.at <= PRIME_FRESH_MS).slice(-2);
+    const shared = current.filter(({ text }) => previous.every(clue => covers(text, clue.groups)));
+    const clue = { key, at, groups };
+    if (!previous.length || !shared.length) {
+      this.clues = [clue];
+      return { direct: [] };
+    }
+    const seen = previous.flatMap(item => item.groups.flat());
+    const overlaps = (left: string, right: string) => left.endsWith(right[0])
+      && shared.some(({ text }) => text.includes(left + right.slice(1)));
+    const repeated = (word: string) => seen.some(old => old === word || overlaps(old, word) || overlaps(word, old));
+    if (groups.every(group => group.some(repeated))) return { direct: [] };
+    this.clues = [...previous, clue];
+    return { direct: [], delayed: shared.length === 1 ? shared[0].card : undefined };
+  }
+
   /**
    * 每轮预激活：拿对方刚说的这句当线索，把 2–3 条旧记忆推到眼前。
    * 这是「不靠模型自觉」的那一环——工具召回要模型主动想起来问，预激活不用。
@@ -1718,44 +1807,68 @@ export class MemoryCoreWorld implements World {
   private async maybePreactivate(now: Date): Promise<void> {
     const cfg = this.cfg();
     const lines = this.preactivateCount();
-    if (!lines || !cfg.memoryEnabled) return;
+    if (!lines || !cfg.memoryEnabled || this.stopped) {
+      this.clues = [];
+      this.primeSession = '';
+      return;
+    }
     const turn = this.lastTurn;
-    if (!turn || turn.text.trim().length < 4) return;
-    if (now.getTime() - turn.at > PRIME_FRESH_MS) return;
+    const nowMs = now.getTime();
+    if (!turn || turn.at > nowMs || nowMs - turn.at > PRIME_FRESH_MS) {
+      this.clues = [];
+      return;
+    }
+    const spoken = turn.spoken ?? turn.text.trim();
+    const changedTopic = /换(?:个|一个)?话题|说点别的|聊点别的|不聊这个|先不说这个/;
+    if (changedTopic.test(spoken) || changedTopic.test(turn.text)) this.clues = [];
+    if (spoken.length < 4) return;
     // 有 cursor 就用 cursor，没有就退回时间戳——不能因为宿主不给 cursor 就永远不推
     const key = turn.cursor >= 0 ? `c${turn.cursor}` : `t${turn.at}`;
-    if (this.primedFor === key) return;
+    if (this.primedFor === key || this.pendingPrimes.has(key)) return;
 
-    // 软加权，不硬过滤：库里大头是 episode，砍掉就没什么可推的了
     const kindBias: Record<string, number> = { fact: 1.25, promise: 1.3, self: 1.15, note: 0.9, episode: 0.8 };
     const pool = this.recallCards(this.store.recallable());
-    const picked = rankCardsScored(pool.cards, {
-      // 太长的消息会把线索稀释掉，只取开头一段当查询
-      query: turn.text.slice(0, 200),
-      limit: 12,
+    // 太长的消息会把线索稀释掉，只取开头一段当查询
+    const query = spoken.slice(0, 200);
+    const ranked = rankCardsScored(pool.cards, {
+      query,
+      limit: pool.cards.length,
+      now: nowMs,
       useAging: cfg.recallUseAging !== false,
       requireHit: true,
       minBigrams: 1,
       synonyms: cfg.synonyms,
-      cacheKey: pool.cacheKey,
-    })
+      cacheKey: pool.cacheKey && `${this.dataDir}|${pool.cacheKey}`,
+    });
+    const episodes = ranked.map(hit => hit.card).filter(card => card.kind === 'episode');
+    const { direct, delayed } = this.pickEpisodes(episodes, query, key, turn.at, nowMs);
+    const ready = (card: Card) => {
+      const last = Date.parse(card.lastPrimedAt ?? '');
+      return !Number.isFinite(last) || nowMs - last > PRIME_COOLDOWN_MS;
+    };
+    const picked = ranked
+      .filter(hit => hit.card.kind !== 'episode' || direct.includes(hit.card))
+      .slice(0, 12)
       .map((x) => ({ card: x.card, adj: x.score * (kindBias[x.card.kind] ?? 1) }))
       .sort((a, b) => b.adj - a.adj)
-      .filter((x) => {
-        const last = Date.parse(x.card.lastPrimedAt ?? '');
-        return !Number.isFinite(last) || now.getTime() - last > PRIME_COOLDOWN_MS;
-      })
+      .filter((x) => ready(x.card))
       .slice(0, lines)
       .map((x) => x.card);
+    if (delayed && picked.length < lines && ready(delayed)) picked.push(delayed);
     // 她一个人待着时写下的那句：优先挑和这句话沾边的那条。
     // 措辞是「写过」不是「想过」——那句话是另一次调用产出的，她并没有真的经历那个思考过程，
     // 说成回忆就是在逼她认领一段不存在的经历。
     const change = cfg.shareSelfThought === false ? null : this.pickReviewChange(turn.text);
     const think = cfg.shareSelfThought === false || change ? null : this.pickSelfThought(now, turn.text);
-    if (!picked.length && !think && !change) return;
+    const action = this.workApproach(now);
+    if (!picked.length && !think && !change && !action) return;
 
     const tz = this.tz();
     const parts: string[] = [];
+    if (action) {
+      const style = action === 'listen' ? '先听完，别急着给建议' : action === 'wait' ? '不追问' : '先听完，别急着给建议，也不追问';
+      parts.push(`（仅在同一位桌宠主人还在抱怨工作时，${style}。当下意愿优先，若求助就帮忙，换人换题即忽略，不必提往事。）`);
+    }
     if (change) parts.push(change.text);
     if (think) {
       const when = think.ts ? formatLocal(think.ts, tz).slice(11, 16) : '';
@@ -1769,9 +1882,12 @@ export class MemoryCoreWorld implements World {
       if (this.pendingChanges.has(change.afterId)) return;
       this.pendingChanges.add(change.afterId);
     }
+    this.pendingPrimes.add(key);
     const ok = await this.push('mcore.prime', parts.join('\n'), 'piggyback');
+    this.pendingPrimes.delete(key);
     if (change) this.pendingChanges.delete(change.afterId);
     if (!ok) return;
+    if (delayed && this.clues.at(-1)?.key === key) this.clues = [];
     this.primedFor = key;
     if (picked.length) this.store.prime(picked.map((c) => c.id));
     if (change) {
@@ -1818,7 +1934,7 @@ export class MemoryCoreWorld implements World {
     return null;
   }
 
-  private readThoughts(limit = 40): { id: string; ts: string; text: string; importance: number; memoryKeep?: unknown }[] {
+  private readThoughts(limit = 40): { id: string; ts: string; text: string; importance: number; memoryKeep?: unknown; seeds?: unknown }[] {
     const file = join(this.dataDir, '..', 'self-awareness', 'thoughts.jsonl');
     if (!existsSync(file)) return [];
     let lines: string[] = [];
@@ -1830,7 +1946,7 @@ export class MemoryCoreWorld implements World {
     const out: ReturnType<MemoryCoreWorld['readThoughts']> = [];
     for (const line of lines) {
       try {
-        const t = JSON.parse(line) as { id?: string; ts?: string; text?: unknown; importance?: number; memoryKeep?: unknown };
+        const t = JSON.parse(line) as { id?: string; ts?: string; text?: unknown; importance?: number; memoryKeep?: unknown; seeds?: unknown };
         // 同上：非字符串一律跳过，别让它变成一张「[object Object]」的卡片
         if (typeof t.text !== 'string' || !t.text.trim()) continue;
         out.push({
@@ -1839,6 +1955,7 @@ export class MemoryCoreWorld implements World {
           text: t.text,
           importance: Number(t.importance) || 0,
           memoryKeep: t.memoryKeep,
+          seeds: t.seeds,
         });
       } catch {
         // 坏行跳过
@@ -1996,17 +2113,102 @@ export class MemoryCoreWorld implements World {
     }
   }
 
+  private blockedReviewTopics(): Set<string> | null {
+    const editsFile = join(this.dataDir, '..', 'self-awareness', 'growth-edits.json');
+    const edits = existsSync(editsFile) ? readJson<unknown>(editsFile, null) : [];
+    if (!Array.isArray(edits) || !edits.every(edit => typeof edit?.id === 'string'
+      && typeof edit.version === 'string' && (edit.text === null || typeof edit.text === 'string'))) return null;
+    return new Set(edits.map(edit => edit.id));
+  }
+
+  private noteWorkRequest(event: EventEnvelope, events: readonly EventEnvelope[]): void {
+    const text = typeof event.meta?.text === 'string' ? event.meta.text.trim() : extractUserText(event.text);
+    if (!/^(?:我希望|请)?(?:以后|今后)/.test(text) || /[?？「」“”"]/.test(text)
+      || !/建议|主意|办法|追问|追着问|问我|先听|直接说|不用听/.test(text)) return;
+    const speaker = desktopSpeaker(event.meta);
+    const at = Date.parse(event.ts);
+    if (!WORK.test(text)) {
+      if (!/^(?:我希望|请)?(?:以后|今后)(?:这种事|这类事|遇到这种事|都)?你?(?:就|可以)?(?:直接|不用|别|请|先|多)/.test(text)) return;
+      const prior = events.filter(other => other.cursor < event.cursor && !isOutboundOrReceipt(other))
+        .sort((left, right) => right.cursor - left.cursor).slice(0, 2);
+      let related = false;
+      for (const prev of prior) {
+        if (prev.senderKey !== event.senderKey || desktopSpeaker(prev.meta) !== speaker || prev.run !== event.run
+          || prev.meta?.sessionId !== event.meta?.sessionId || !(at - Date.parse(prev.ts) >= 0 && at - Date.parse(prev.ts) <= PRIME_FRESH_MS)) break;
+        const spoken = typeof prev.meta?.text === 'string' ? prev.meta.text : extractUserText(prev.text);
+        if (workComplaint(spoken)) { related = true; break; }
+        if (!/^(?:这次)?你?帮我想想怎么办[？?。]?$/.test(spoken)) break;
+      }
+      if (!related) return;
+    }
+    const key = speaker ?? 'desktop';
+    const since = this.state.workVentSince ??= {};
+    if (at > (since[key] ?? 0)) {
+      since[key] = at;
+      this.save(true);
+    }
+  }
+
+  private workApproach(now: Date): 'listen' | 'wait' | 'listen-wait' | undefined {
+    const turn = this.lastTurn;
+    if (!turn || turn.sender !== 'desktop-pet.chat' || !workComplaint(turn.spoken)
+      || !this.cfg().memoryEnabled || this.cfg().shareSelfThought === false || !this.preactivateCount()) return;
+    const file = join(this.dataDir, '..', 'self-awareness', 'reflections.jsonl');
+    if (!existsSync(file)) return;
+    try {
+      const seen = new Set<string>();
+      for (const line of readFileSync(file, 'utf8').split('\n').reverse()) {
+        if (!line.trim()) continue;
+        const reflection = JSON.parse(line);
+        if (reflection.review === undefined) continue;
+        const entries = reflection.review?.entries;
+        if (!Array.isArray(entries) || entries.length > 2) return;
+        const entry = entries.find(item => item?.workVent !== undefined);
+        if (!entry) {
+          for (const item of entries) seen.add(item.topic.normalize('NFKC').toLowerCase().replace(/\s+/g, ''));
+          continue;
+        }
+        const { thoughtId, ref, action, proof } = entry.workVent;
+        const topic = entry.topic.normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+        const topicId = createHash('sha256').update(JSON.stringify(['topic', topic])).digest('hex');
+        if (seen.has(topic) || !WORK.test(topic) || this.blockedReviewTopics()?.has(topicId) !== false
+          || !['listen', 'wait', 'listen-wait'].includes(action) || !/^r:\d+$/.test(ref)
+          || entries.filter(item => item.workVent).length !== 1) return;
+        const sources = entry.sources;
+        if (!Array.isArray(sources) || sources.length > 8 || !sources.includes(thoughtId) || new Set(sources).size !== sources.length) return;
+        const matches = this.readThoughts(Infinity).filter(item => sources.includes(item.id));
+        if (matches.length !== sources.length || new Set(matches.map(item => item.id)).size !== sources.length) return;
+        const thought = matches.find(item => item.id === thoughtId);
+        if (!thought || !Array.isArray(thought.seeds) || !thought.seeds.includes(ref)) return;
+        const rows = this.raw.all().filter(row => `r:${row.cursor}` === ref);
+        const raw = rows[0];
+        if (rows.length !== 1 || raw.sender !== turn.sender || raw.speaker !== turn.speaker || !Number.isSafeInteger(raw.cursor)) return;
+        const at = Date.parse(raw.ts);
+        if (!(at >= (this.state.workVentSince?.[turn.speaker ?? 'desktop'] ?? 0) && now.getTime() - at < WORK_EVIDENCE_MS
+          && at <= Date.parse(thought.ts) && Date.parse(thought.ts) <= Date.parse(reflection.ts) && Date.parse(reflection.ts) <= now.getTime())) return;
+        const actual = createHash('sha256').update(JSON.stringify([thought.id, thought.ts, thought.text,
+          ref, raw.ts, raw.sender, raw.speaker, raw.text, action])).digest('hex');
+        if (actual === proof) return action;
+        return;
+      }
+    } catch {
+      return;
+    }
+  }
+
+  private skipFollowUp(now: Date): boolean {
+    const action = this.workApproach(now);
+    return action === 'wait' || action === 'listen-wait';
+  }
+
   private pickReviewChange(query: string): { topicId: string; afterId: string; text: string } | null {
     const dir = join(this.dataDir, '..', 'self-awareness');
     const file = join(dir, 'reflections.jsonl');
     if (!existsSync(file)) return null;
     const tokens = new Set(tokenize(query).filter(isContentToken));
     if (!tokens.size) return null;
-    const editsFile = join(dir, 'growth-edits.json');
-    const edits = existsSync(editsFile) ? readJson<unknown>(editsFile, null) : [];
-    if (!Array.isArray(edits) || !edits.every(edit => typeof edit?.id === 'string'
-      && typeof edit.version === 'string' && (edit.text === null || typeof edit.text === 'string'))) return null;
-    const blocked = new Set(edits.map(edit => edit.id));
+    const blocked = this.blockedReviewTopics();
+    if (!blocked) return null;
     const seen = new Set<string>();
     let thoughts: ReturnType<MemoryCoreWorld['readThoughts']> | undefined;
     try {
@@ -2182,6 +2384,10 @@ export class MemoryCoreWorld implements World {
     if (urge) due = 0;
     if (Number.isFinite(due) && due > now.getTime()) return;
 
+    const silence = lastUser ? now.getTime() - lastUser : Infinity;
+    const wait = silence <= 45 * 60_000 && this.skipFollowUp(now);
+    if (wait && silence <= FOLLOW_UP_WINDOW_MS) return;
+
     const defer = (minutes: number) => {
       this.state.proactiveDueAt = new Date(now.getTime() + minutes * 60_000).toISOString();
       this.save();
@@ -2234,6 +2440,7 @@ export class MemoryCoreWorld implements World {
           const age = now.getTime() - (Date.parse(t.ts) || 0);
           return Number.isFinite(age) && age < 1.5 * 3_600_000;
         }) ?? null;
+    if (wait && WORK.test(urge?.text ?? think?.text ?? '')) return;
     const thinkLine = urge
       ? `\n（你刚才一个人在想的：${clip(urge.text, 60)}；他已经 ${urge.quietMin} 分钟没说话了）`
       : think ? `\n（你刚才一个人在想的：${clip(think.text, 60)}）` : '';
@@ -2264,7 +2471,7 @@ export class MemoryCoreWorld implements World {
     const age = now.getTime() - Date.parse(followUp.endedAt);
     return age >= FOLLOW_UP_QUIET_MS && age <= FOLLOW_UP_WINDOW_MS
       && this.lastTurn?.cursor === cursor && this.lastTurn.at === Date.parse(followUp.userAt)
-      && this.state.energy >= 22;
+      && this.state.energy >= 22 && !this.skipFollowUp(now);
   }
 
   private queueFollowUp(now: Date, id: string, cursor: number, endedAt?: string): void {

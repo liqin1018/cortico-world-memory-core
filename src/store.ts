@@ -73,6 +73,7 @@ export interface RawEntry {
   cursor: number;
   ts: string;
   sender: string;
+  speaker?: string;
   text: string;
 }
 
@@ -106,6 +107,7 @@ export interface CoreState {
   /** 自我意识插件写过的那条想法，已经推给主模型了——别每轮都推同一条。 */
   lastSelfThoughtId?: string;
   primedChanges?: Record<string, string>;
+  workVentSince?: Record<string, number>;
   /** 自我意识写下的「想说话」已经用来开过口了，别重复。 */
   lastUrgeId?: string;
   /** 任意一条承诺的最近提醒时间：用来控制两条之间的最小间隔。 */

@@ -5,6 +5,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
+import { mock } from 'node:test';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CardStore, RawLog, demoteTech } from '../src/store.ts';
@@ -299,6 +300,224 @@ const ok = (cond: boolean, msg: string) => {
   ok(result.includes(marked) && String(pushed[0]?.text).includes(marked), '10) 有出处的显式推测在工具和预激活中标记一致');
 
   await world.stop();
+}
+
+{
+  const rain = '今天又下雨了';
+  const bus = '等公交等了好久';
+  const shop = '还是在那家便利店门口';
+  const stories = [
+    '下雨，公交，便利店，躲雨时聊了很久',
+    '下雨，公交，书店，借了把伞',
+    '下雨，地铁，便利店，买了热牛奶',
+    '晴天，公交，便利店，买了张明信片',
+  ];
+  const base = Date.parse('2026-12-22T04:00:00Z');
+  mock.timers.enable({ apis: ['Date'], now: base });
+  function chat(texts = stories) {
+    const dataDir = mkdtempSync(join(tmpdir(), 'mcore-late-'));
+    const cfg = { ...MEMORY_CORE_DEFAULTS, enabled: true, siteEnabled: false, proactiveEnabled: false, captureTurns: false };
+    const events: Record<string, unknown>[] = [];
+    const sent: string[] = [];
+    const host = {
+      store: { range: ({ origin }: { origin: string }) => origin === 'external' ? [...events].reverse() : [] },
+      pushEvent: async (event: { type: string; text: string }, options: { trigger: string }) => {
+        if (event.type === 'mcore.prime' && options.trigger === 'piggyback') sent.push(event.text);
+        return accepted;
+      },
+    };
+    const open = () => {
+      const world = new MemoryCoreWorld({ cfg, dataDir, timezone: 'Asia/Shanghai', botDir: dataDir } as never);
+      const core = world as unknown as {
+        host: typeof host;
+        store: CardStore;
+        onTurnEnded(): void;
+        tick(force: boolean): Promise<void>;
+        lastUserProbe: number;
+        probeLastUser(now: number): number | null;
+        maybePreactivate(now: Date): Promise<void>;
+      };
+      core.host = host;
+      return core;
+    };
+    let core = open();
+    const cards = texts.map(text => core.store.add({
+      kind: 'episode', text, createdAt: new Date(base).toISOString(), weight: 0.6, basis: 'said',
+    }).card);
+    let time = base;
+    let accepted = true;
+    const probe = async () => {
+      core.lastUserProbe = 0;
+      core.probeLastUser(time);
+      await core.maybePreactivate(new Date(time));
+    };
+    const say = async (text: string, extra = {}, gap = 60_000) => {
+      time += gap;
+      mock.timers.setTime(time);
+      events.push({ cursor: events.length + 1, ts: new Date(time).toISOString(), senderKey: 'private:123', text, ...extra });
+      await probe();
+    };
+    return {
+      cards, sent, say, probe, cfg, dataDir, store: core.store,
+      accept(value: boolean) { accepted = value; },
+      restart() { core = open(); },
+      async race() {
+        const tick = core.tick(false);
+        core.onTurnEnded();
+        await tick;
+      },
+    };
+  }
+
+  for (const texts of [stories, [...stories].reverse()]) {
+    const trial = chat(texts);
+    await trial.say(rain);
+    await trial.say(bus);
+    ok(!trial.sent.length && trial.cards.every(card => !card.primedCount && !card.uses),
+      '10) 下雨、公交仍有歧义，前两轮不投递也不记账');
+    await trial.say(shop);
+    const target = trial.cards.find(card => card.text === stories[0])!;
+    ok(trial.sent.length === 1 && trial.sent[0].includes(stories[0]) && !stories.slice(1).some(text => trial.sent[0].includes(text))
+      && target.primedCount === 1 && !target.uses && trial.cards.every(card => card === target || !card.primedCount),
+      '10) 三轮只送 A 一次，颠倒入库顺序结果不变');
+  }
+  const alone = chat();
+  await alone.say(shop);
+  ok(!alone.sent.length && alone.cards.every(card => !card.primedCount), '10) 新实例只说同一句便利店无法认定 A');
+  const clear = chat();
+  await clear.say('下雨时等公交，在便利店躲雨');
+  ok(clear.sent.length === 1 && clear.sent[0].includes(stories[0]) && !/借了把伞|热牛奶|明信片/.test(clear.sent[0]),
+    '10) 单轮已说清立即只送 A');
+  const sunny = chat();
+  await sunny.say('今天是晴天');
+  ok(sunny.sent.length === 1 && sunny.sent[0].includes(stories[3]), '10) 晴天唯一命中 D，不等第三句');
+  await sunny.say(bus);
+  await sunny.say(shop);
+  ok(sunny.sent.length === 1, '10) 晴天换掉下雨后，后两句不再带出 A');
+  const distinct = chat(['海边露营捡到贝壳', '深山滑雪丢了手套']);
+  await distinct.say('还记得海边露营和深山滑雪吗');
+  ok(distinct.sent.length === 1 && distinct.cards.every(card => card.primedCount === 1),
+    '10) 同句说清两段不同经历，仍按原名额直接推送');
+
+  for (const [name, extra] of [
+    ['换人', { senderKey: 'private:456' }], ['换会话', { meta: { sessionId: 'other' } }],
+    ['换运行分片', { run: 'other' }], ['不明身份', { senderKey: 'private:' }], ['无游标', { cursor: -1 }],
+  ] as const) {
+    const trial = chat();
+    await trial.say(rain);
+    await trial.say(bus, extra);
+    await trial.say(shop);
+    ok(!trial.sent.length, '10) ' + name + '不能串起前后线索');
+  }
+  for (const [name, middle, extra] of [
+    ['重复', rain], ['同义', '今天真是雨天'], ['泛词', '今天还是这样'],
+    ['回执', bus, { type: 'qq-official.sent' }], ['鱼回复', bus, { senderKey: 'desktop-pet.self' }],
+    ['消息包装', '【公交】今天还是这样'], ['按原话', bus, { meta: { text: '今天还是这样' } }],
+  ] as const) {
+    const trial = chat();
+    await trial.say(rain);
+    await trial.say(middle, extra);
+    await trial.say(shop);
+    ok(!trial.sent.length, '10) ' + name + '不能补齐公交线索');
+  }
+  for (const mode of ['明确换题', '无关话题', '超时', '重启', '关预激活', '关记忆', '退休', '冷层', '更正', '更正仍匹配']) {
+    const trial = chat();
+    const target = trial.cards[0];
+    await trial.say(rain);
+    await trial.say(bus);
+    if (mode === '明确换题') await trial.say('换个话题，也说说公交');
+    if (mode === '无关话题') await trial.say('明晚去看电影吧');
+    if (mode === '重启') trial.restart();
+    if (mode.startsWith('关')) {
+      if (mode === '关预激活') trial.cfg.preactivateLines = 0;
+      else trial.cfg.memoryEnabled = false;
+      await trial.say(shop);
+      trial.cfg.preactivateLines = 2;
+      trial.cfg.memoryEnabled = true;
+    }
+    if (mode === '退休') trial.store.retire(target.id);
+    if (mode === '冷层') trial.store.chill([target.id]);
+    if (mode.startsWith('更正')) {
+      const dir = join(trial.dataDir, 'self-awareness');
+      mkdirSync(dir);
+      const text = mode === '更正' ? '地铁，便利店，改买了茶' : '下雨，公交，便利店，改买了茶';
+      writeFileSync(join(dir, 'growth-edits.json'), JSON.stringify([{ cardId: target.id, cardText: target.text, text }]));
+    }
+    await trial.say(shop, {}, mode === '超时' ? 9 * 60_000 + 1 : 60_000);
+    if (mode === '更正仍匹配') {
+      ok(trial.sent.length === 1 && trial.sent[0].includes('改买了茶') && !trial.sent[0].includes('聊了很久'),
+        '10) 等待期间更正后仍匹配，只推最新文字');
+    } else ok(!trial.sent.length && !target.primedCount, '10) ' + mode + '后不能用旧依据推卡');
+  }
+  const halves = chat(['下雨，操场', '下雨，公园', '公交，学校', '公交，商场']);
+  await halves.say(rain);
+  await halves.say(bus);
+  ok(!halves.sent.length, '10) 两轮各中不同的卡，不拼成经历');
+  const topic = chat();
+  await topic.say(rain);
+  await topic.say(bus);
+  await topic.say('换个话题：' + shop);
+  ok(!topic.sent.length, '10) 清理说话人前缀不能漏掉冒号前的换题提示');
+  const wrapped = chat();
+  await wrapped.say('【便利店】' + rain);
+  await wrapped.say('【便利店】' + bus);
+  ok(!wrapped.sent.length, '10) 包装里的地点不算独立线索');
+  await wrapped.say(shop);
+  ok(wrapped.sent.length === 1 && wrapped.sent[0].includes(stories[0]), '10) 清理包装后仍可按原话认出 A');
+  const split = chat(['便利店，热茶', '便利服务', '利店招牌']);
+  await split.say('真的很便利');
+  await split.say('看见利店');
+  ok(!split.sent.length, '10) 便利和利店是同一词的重叠二元组');
+
+  const pair = chat(stories.slice(0, 3));
+  await pair.say(bus);
+  await pair.say(shop);
+  ok(pair.sent.length === 1 && pair.sent[0].includes(stories[0]), '10) 两轮足够就送，不等凑满三轮');
+  const changed = chat();
+  await changed.say(rain);
+  await changed.say(bus);
+  const dir = join(changed.dataDir, 'self-awareness');
+  mkdirSync(dir);
+  const before = { id: 'early', ts: '2026-12-19T04:00:00Z', text: '下雨等公交时，想建议去便利店。' };
+  const after = { id: 'later', ts: '2026-12-20T04:00:00Z', text: '下雨等公交时，我改主意了，便利店太远。' };
+  writeFileSync(join(dir, 'thoughts.jsonl'), [before, after].map(item => JSON.stringify(item)).join('\n'));
+  const entry = (topic: string) => ({ topic, sources: [before.id, after.id], change: { beforeId: before.id, afterId: after.id } });
+  writeFileSync(join(dir, 'reflections.jsonl'), JSON.stringify({ review: { entries: [entry('下雨'), entry('便利店')] } }));
+  await changed.say(shop);
+  const topicId = (word: string) => createHash('sha256').update(JSON.stringify(['topic', word])).digest('hex');
+  const state = JSON.parse(readFileSync(join(changed.dataDir, 'memory-core', 'state.json'), 'utf8'));
+  ok(changed.sent.length === 1 && changed.sent[0].includes(stories[0]) && changed.sent[0].includes(after.text)
+    && state.primedChanges?.[topicId('便利店')] === after.id && !state.primedChanges[topicId('下雨')],
+    '10) 转变只用当前话题，和跨轮经历同次投递，分别记账');
+
+  const retry = chat();
+  await retry.say(rain);
+  await retry.probe();
+  await retry.say(bus);
+  retry.accept(false);
+  await retry.say(shop);
+  ok(retry.sent.length === 1 && !retry.cards[0].primedCount && !retry.cards[0].lastPrimedAt, '10) 投递失败不计数、不冷却');
+  retry.accept(true);
+  await retry.race();
+  await retry.probe();
+  await retry.say('下雨等公交在便利店躲雨');
+  ok(retry.sent.length === 2 && retry.sent.every(text => text.includes(stories[0])) && retry.cards[0].primedCount === 1,
+    '10) 心跳与回合结束并发重试仅成功一次，后续单轮遵守冷却');
+
+  for (const lines of [1, 2]) {
+    const trial = chat();
+    trial.cfg.preactivateLines = lines;
+    trial.store.update(trial.cards[0].id, { basis: 'inferred' });
+    trial.store.add({ kind: 'fact', text: '早餐爱喝豆浆', basis: 'said' });
+    await trial.say(rain);
+    await trial.say(bus);
+    await trial.say(shop + '，早餐爱喝豆浆');
+    const text = trial.sent.join('');
+    ok(trial.sent.length === 1 && text.includes('早餐爱喝豆浆') && (text.match(/· /g) ?? []).length === lines
+      && (lines === 1 ? !trial.cards[0].primedCount : text.includes(stories[0] + '（这是我的推测，主人没确认过）'))
+      && trial.cards[0].basis === 'inferred' && !trial.cards[0].uses, '10) 明确卡优先，跨轮占原有名额并保留推测保护 ' + lines);
+  }
+  mock.timers.reset();
 }
 
 /* 11) 关掉预激活就一条都不推 */
@@ -955,6 +1174,150 @@ const ok = (cond: boolean, msg: string) => {
   ok((await prime('今天晚饭吃什么')).includes(fresh.text) && internals.state.lastSelfThoughtId === fresh.id
     && !await prime(), '26) 未命中仍走普通想法，隔轮回到同一话题也不重推');
   await world.stop();
+}
+
+{
+  const base = Date.parse('2026-12-23T04:00:00Z');
+  mock.timers.enable({ apis: ['Date'], now: base });
+  const dataDir = mkdtempSync(join(tmpdir(), 'mcore-work-'));
+  const dir = join(dataDir, 'self-awareness');
+  mkdirSync(dir);
+  const write = (name: string, ...rows: unknown[]) => writeFileSync(join(dir, name), rows.map(row => JSON.stringify(row)).join('\n'));
+  const cfg = { ...MEMORY_CORE_DEFAULTS, enabled: true, siteEnabled: false, captureTurns: false, nightlyConsolidate: false,
+    sleepStart: '', sleepEnd: '', quietStart: '', quietEnd: '', proactiveDailyCap: 1, idleGateMin: 6 };
+  const context = { cfg, dataDir, timezone: 'Asia/Shanghai', botDir: dataDir } as never;
+  const stamp = (offset: number) => new Date(base + offset * 60_000).toISOString();
+  const raw = { cursor: 7, ts: stamp(-3000), sender: 'desktop-pet.chat', text: '以后我抱怨工作时，先听我说完，也不用追着问。' };
+  const thought = { id: 'source', ts: stamp(-2000), text: '工作抱怨时我想先听他说。', seeds: ['r:7'] };
+  const topic = '工作抱怨';
+  const topicId = createHash('sha256').update(JSON.stringify(['topic', topic])).digest('hex');
+  const review = (row = raw, action = 'listen-wait') => {
+    const ref = 'r:' + row.cursor;
+    const proof = createHash('sha256').update(JSON.stringify([thought.id, thought.ts, thought.text, ref, row.ts, row.sender, null, row.text, action])).digest('hex');
+    const workVent = { thoughtId: thought.id, ref, action, proof };
+    return { ts: stamp(-1440), review: { entries: [{ topic, text: '只用于测试', sources: [thought.id], workVent }] } };
+  };
+  const complaint = '今天加班又被临时改需求，真的很烦';
+  const events: { cursor: number; ts: string; text: string; senderKey: string; meta?: { userId: string } }[] = [];
+  const pushed: { type: string; text: string }[] = [];
+  const deferred: (() => string | null)[] = [];
+  const host = {
+    store: { range: (query: { source?: string }) => query.source ? [{ cursor: 999, type: 'desktop-pet.self',
+      text: '你愿意再讲讲吗？', meta: { kind: 'say' } }] : events },
+    pushEvent: async (event: typeof pushed[number]) => { pushed.push(event); return true; },
+    pushDeferred: (event: { render(): string | null }) => deferred.push(event.render),
+  } as never;
+  let world = new MemoryCoreWorld(context);
+  const core = () => world as unknown as {
+    raw: RawLog; store: CardStore; maybePreactivate(now: Date): Promise<void>; maybeProactive(now: Date): Promise<void>; maybeRemind(now: Date): Promise<void>;
+    state: { chatFollowUp?: { cursor: number; userAt: string; endedAt: string }; proactiveCount?: number; proactiveDay?: string; proactiveDueAt?: string };
+  };
+  let cursor = 50;
+  const say = async (text = complaint, senderKey = 'desktop-pet.chat', userId?: string) => {
+    pushed.length = 0;
+    mock.timers.setTime(Date.now() + 1000);
+    events.push({ cursor: ++cursor, ts: new Date().toISOString(), text, senderKey, ...(userId ? { meta: { userId } } : {}) });
+    world.onTurnEnded();
+    await core().maybePreactivate(new Date());
+    return pushed.filter(event => event.type === 'mcore.prime' && event.text.includes('当下意愿优先')).map(event => event.text).join('');
+  };
+  try {
+    core().raw.add([raw]);
+    await world.start(host);
+    write('thoughts.jsonl', thought);
+    ok(!await say() && !!core().state.chatFollowUp, '相处：缺失整理沿用原行为');
+    write('reflections.jsonl', { ts: stamp(-1440), text: '旧格式' });
+    ok(!await say() && !!core().state.chatFollowUp, '相处：旧格式不补推偏好');
+    write('reflections.jsonl', review());
+    ok((await say()).includes('先听') && !core().state.chatFollowUp, '相处：证据匹配时先听且不追问');
+    for (const text of ['这次你帮我想想怎么办', '今天加班很烦，你帮我分析一下', '加班很烦，直接给建议吧',
+      '今天加班很烦，你可以追问我', '天气很烦', '工作工作工作', '很烦很烦很烦', '朋友说加班很烦', '工作不是很烦', '换个话题，工作很烦，陪我聊电影']) {
+      ok(!await say(text) && !!core().state.chatFollowUp, '相处：不拿旧经验约束新诉求或弱线索 ' + text);
+    }
+    ok(!await say(complaint, 'private:12345') && !await say(complaint, 'desktop-pet.chat', 'other')
+      && !!core().state.chatFollowUp, '相处：换渠道、换人都不借用');
+    ok(!await say('今晚想静静') && !core().state.chatFollowUp && !!await say(), '相处：临时要安静只影响当时，工作经验仍在');
+    cfg.shareSelfThought = false;
+    ok(!await say() && !!core().state.chatFollowUp, '相处：关闭分享后提示和接话一起回退');
+    cfg.shareSelfThought = true;
+    cfg.preactivateLines = 0;
+    ok(!await say() && !!core().state.chatFollowUp, '相处：关掉预激活不使用经验');
+    cfg.preactivateLines = 2;
+    for (const text of [null, '更正原来的理解']) {
+      write('growth-edits.json', [{ id: topicId, text, version: 'old' }]);
+      ok(!await say() && !!core().state.chatFollowUp, '相处：隐藏或更正后不用旧经验 ' + text);
+    }
+    write('growth-edits.json', []);
+    for (const rows of [[], [thought, thought], [{ ...thought, seeds: ['r:8'] }], [{ ...thought, text: '我猜的' }]]) {
+      write('thoughts.jsonl', ...rows);
+      ok(!await say() && !!core().state.chatFollowUp, '相处：想法删除、重复、错引或被改写时回退 ' + rows.length);
+    }
+    write('thoughts.jsonl', thought);
+    const broken = review();
+    broken.review.entries[0].workVent.ref = 'r:8';
+    write('reflections.jsonl', review(), broken);
+    ok(!await say() && !!core().state.chatFollowUp, '相处：最新依据不成立时不能捞回更早经验');
+    write('reflections.jsonl', review(), { review: { entries: '坏数据' } });
+    ok(!await say(), '相处：新整理结构损坏不回捞');
+    write('reflections.jsonl', review(), { review: { entries: [{ topic, text: '现在有冲突', sources: [thought.id] }] } });
+    ok(!await say(), '相处：同话题新整理有冲突不回捞');
+    writeFileSync(join(dir, 'reflections.jsonl'), JSON.stringify(review()) + '\n{');
+    ok(!await say() && !!core().state.chatFollowUp, '相处：整理损坏不沿用旧经验');
+    write('reflections.jsonl', review());
+    core().raw.remove(raw.cursor);
+    ok(!await say() && !!core().state.chatFollowUp, '相处：原话删除立即失效');
+    const expiring = { ...raw, cursor: 6, ts: stamp(-14 * 1440 + 1) };
+    core().raw.add([expiring]);
+    write('thoughts.jsonl', { ...thought, seeds: ['r:6'] });
+    write('reflections.jsonl', review(expiring));
+    ok(!!await say(), '相处：有效期从主人原话算起');
+    mock.timers.setTime(base + 60_000);
+    ok(!await say() && !!core().state.chatFollowUp, '相处：原话满 14 天后不再生效');
+    const listen = { ...raw, cursor: 8, text: '以后我抱怨工作时，先听我说完。' };
+    const wait = { ...raw, cursor: 9, text: '以后我抱怨工作时，别追问。' };
+    core().raw.add([raw, listen, wait]);
+    write('thoughts.jsonl', { ...thought, seeds: ['r:9'] });
+    write('reflections.jsonl', review(wait, 'wait'));
+    ok((await say()).includes('不追问') && !pushed.some(event => event.text.includes('先听')) && !core().state.chatFollowUp,
+      '相处：不追问不等同于先听');
+    write('thoughts.jsonl', { ...thought, seeds: ['r:8'] });
+    write('reflections.jsonl', review(listen, 'listen'));
+    ok((await say()).includes('先听') && !!core().state.chatFollowUp, '相处：只说先听仍保留话头');
+    const follow = core().state.chatFollowUp!;
+    mock.timers.setTime(Date.now() + 7 * 60_000);
+    write('urges.jsonl', { id: 'pending', type: 'chat-follow-up', ts: new Date().toISOString(), text: complaint,
+      chatCursor: follow.cursor, activityAt: follow.userAt, chatEndedAt: follow.endedAt });
+    core().state.proactiveDay = '2026-12-23';
+    core().state.proactiveCount = 1;
+    await core().maybeProactive(new Date());
+    ok(!deferred.length, '相处：先听不绕过主动上限');
+    core().state.proactiveCount = 0;
+    cfg.sleepStart = '11:00';
+    cfg.sleepEnd = '13:00';
+    await core().maybeProactive(new Date());
+    ok(!deferred.length, '相处：在睡眠时间不排队');
+    cfg.sleepStart = cfg.sleepEnd = '';
+    await core().maybeProactive(new Date());
+    write('thoughts.jsonl', thought);
+    write('reflections.jsonl', review());
+    ok(deferred.length === 1 && deferred[0]() === null && !core().state.proactiveCount, '相处：排队后新增不追问依据，投递前拦住且不扣次数');
+    core().store.add({ kind: 'promise', text: '到点提醒喝水', dueAt: stamp(0) });
+    await core().maybeRemind(new Date());
+    ok(pushed.some(event => event.type === 'mcore.due' && event.text.includes('喝水')), '相处：安静时仍照常发约定提醒');
+    await say('这次你帮我想想怎么办');
+    ok(!!await say(), '相处：单次求助不撤销下次经验');
+    await say('这次你帮我想想怎么办');
+    await say('以后这种事你直接给建议就好');
+    ok(!await say() && !!core().state.chatFollowUp, '相处：明确长期改口立即生效');
+    await world.stop();
+    events.length = 0;
+    world = new MemoryCoreWorld(context);
+    await world.start(host);
+    ok(!await say() && core().state.chatFollowUp?.cursor === cursor, '相处：重启且历史事件已不可见也不恢复旧偏好');
+  } finally {
+    await world.stop();
+    mock.timers.reset();
+  }
 }
 
 /* 27) 只带 2 小时内的；开关关掉就一条都不带 */
